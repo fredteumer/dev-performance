@@ -76,9 +76,38 @@ def set_state(conn: sqlite3.Connection, repo_id: int, state: str, frm: date, rea
     return True
 
 
+def follow_rename(conn: sqlite3.Connection, source: str, repo_id: int, old: str, new: str) -> None:
+    """📚 Carry a repo rename over to what is keyed by its name, so the renamed repo doesn't
+    look like a new one: 📋 GitHub issue keys (`gh:<name>#<n>`), PR links to those issues
+    (from any repo) and watermarks. Names match case-insensitively, as on the platforms; a mark
+    or link already stored under the new name wins over the old one."""
+    if source == "gh":
+        conn.execute(
+            "UPDATE work_items SET key = 'gh:' || ? || '#' || number"
+            " WHERE source = 'gh' AND repo_id = ?",
+            (new, repo_id),
+        )
+        before, after = f"gh:{old}#", f"gh:{new}#"
+        old_link = "substr(target_key, 1, length(:before)) = :before COLLATE NOCASE"
+        new_link = "substr(target_key, 1, length(:after)) = :after"
+        conn.execute(
+            "UPDATE OR IGNORE pr_links SET target_key = :after"
+            f" || substr(target_key, length(:before) + 1) WHERE {old_link}",
+            {"before": before, "after": after},
+        )
+        conn.execute(
+            f"DELETE FROM pr_links WHERE {old_link} AND NOT {new_link}",
+            {"before": before, "after": after},
+        )
+    old_mark = "source = :source AND scope = :old COLLATE NOCASE"
+    names = {"source": source, "old": old, "new": new}
+    conn.execute(f"UPDATE OR IGNORE watermarks SET scope = :new WHERE {old_mark}", names)
+    conn.execute(f"DELETE FROM watermarks WHERE {old_mark} AND scope != :new", names)
+
+
 def _upsert(conn: sqlite3.Connection, info: RepoInfo, now: str) -> tuple[int, bool]:
     row = conn.execute(
-        "SELECT id FROM repos WHERE source = ? AND external_id = ?",
+        "SELECT id, full_name FROM repos WHERE source = ? AND external_id = ?",
         (info.source, info.external_id),
     ).fetchone()
     conn.execute(
@@ -111,6 +140,8 @@ def _upsert(conn: sqlite3.Connection, info: RepoInfo, now: str) -> tuple[int, bo
         ),
     )
     if row:
+        if row["full_name"] != info.full_name:
+            follow_rename(conn, info.source, row["id"], row["full_name"], info.full_name)
         return row["id"], False
     new_id = conn.execute(
         "SELECT id FROM repos WHERE source = ? AND external_id = ?",

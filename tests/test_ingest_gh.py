@@ -369,3 +369,88 @@ def test_commits_of_prs_pulled_before_merge_info_stay_excluded(conn):
     gh.store_commit(conn, ids, 1, landed("M", "carol"))
     gh.store_commit(conn, ids, 1, landed("d1", "dave", pr=None))
     assert commit_credit(conn) == {"dave": 1}
+
+
+# 📚 Renaming a repo (#6): issue keys, PR → issue links and watermarks follow the new name.
+def issue_node(number=3, title="Flaky retry"):
+    return {
+        "id": f"I_{number}",
+        "number": number,
+        "title": title,
+        "url": "u",
+        "state": "CLOSED",
+        "stateReason": "COMPLETED",
+        "createdAt": "2026-01-20T10:00:00Z",
+        "updatedAt": "2026-02-03T00:00:00Z",
+        "closedAt": "2026-02-03T00:00:00Z",
+        "issueType": None,
+        "author": user("carol"),
+        "assignees": {"nodes": [{"login": "alice"}]},
+        "timelineItems": {
+            "nodes": [
+                {"__typename": "AssignedEvent", "createdAt": "2026-01-25T10:00:00Z"},
+                {
+                    "__typename": "ClosedEvent",
+                    "createdAt": "2026-02-03T00:00:00Z",
+                    "actor": user("alice"),
+                },
+            ]
+        },
+    }
+
+
+def rename(conn, full_name):
+    from datetime import date
+
+    from devperf import repos
+    from devperf.models import RepoInfo
+
+    org, name = full_name.split("/")
+    info = RepoInfo(
+        source="gh", org=org, project=None, name=name, full_name=full_name, external_id="R1",
+        default_branch="main", url=None, created_at="2025-06-01T00:00:00Z",
+        pushed_at="2026-02-03T00:00:00Z", is_archived=False, archived_hint=None,
+    )  # fmt: skip
+    repos.reconcile(conn, "gh", [info], date(2026, 2, 4))
+
+
+def keys(conn):
+    return [r[0] for r in conn.execute("SELECT key FROM work_items ORDER BY key")]
+
+
+def test_renamed_repo_keeps_one_row_per_issue_and_its_links_and_marks(conn):
+    from devperf.ingest.common import get_watermark, set_watermark
+
+    ids = Identities(conn, "gh")
+    gh.store_issue(conn, ids, 1, "acme/foo", issue_node())
+    gh.store_pr(conn, ids, 1, pr_node())  # closes acme/foo#3
+    set_watermark(conn, "gh", "acme/foo", "issues", "2026-02-03T00:00:00Z")
+
+    rename(conn, "acme/bar")
+    gh.store_issue(conn, ids, 1, "acme/bar", issue_node(title="Flaky retries"))
+
+    assert keys(conn) == ["gh:acme/bar#3"]
+    assert conn.execute("SELECT title FROM work_items").fetchone()[0] == "Flaky retries"
+    assert get_watermark(conn, "gh", "acme/bar", "issues") == "2026-02-03T00:00:00Z"
+    assert get_watermark(conn, "gh", "acme/foo", "issues") is None
+    # The PR was pulled before the rename and isn't pulled again; its link still resolves.
+    linked = conn.execute("SELECT item_key FROM m_ticket_to_pr").fetchall()
+    assert [r[0] for r in linked] == ["gh:acme/bar#3"]
+
+
+def test_case_only_rename_moves_keys_links_and_marks_without_losing_them(conn):
+    from devperf.ingest.common import get_watermark, set_watermark
+
+    ids = Identities(conn, "gh")
+    gh.store_issue(conn, ids, 1, "acme/foo", issue_node())
+    gh.store_pr(conn, ids, 1, pr_node())
+    set_watermark(conn, "gh", "acme/foo", "pulls", "2026-02-03T00:00:00Z")
+
+    rename(conn, "acme/Foo")
+
+    assert keys(conn) == ["gh:acme/Foo#3"]
+    links = [r[0] for r in conn.execute("SELECT target_key FROM pr_links WHERE kind = 'closes'")]
+    assert links == ["gh:acme/Foo#3"]
+    marks = conn.execute("SELECT scope FROM watermarks WHERE source = 'gh'").fetchall()
+    assert [r[0] for r in marks] == ["acme/Foo"]
+    assert get_watermark(conn, "gh", "acme/Foo", "pulls") == "2026-02-03T00:00:00Z"

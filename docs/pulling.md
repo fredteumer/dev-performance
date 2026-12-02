@@ -48,9 +48,11 @@ unprefixed one needs both). With a scope file:
   own watermark (or, from before per-repo watermarks, its project's), not from the start. (A
   project with no per-repo watermarks yet keeps using its old project-level one.)
 
-🔁 Watermarks are keyed by full name, so **renaming a repo** makes its next pull start over from
-the earliest backfill (re-reading its PRs; upserts keep that idempotent). A repo renamed out of
-the scope keeps its old name in the database until it's rediscovered in scope.
+🔁 **Renaming a repo** carries over. Discovery, which every pull runs first, knows the repo by its
+platform ID, and moves what is keyed by its name to the new one: its watermarks and, on 🐙 GitHub,
+its issue keys (`gh:<name>#<n>`) and PR links to those issues. The next pull carries on where the
+last one stopped, and each issue stays one row. A repo renamed out of the scope keeps its old name
+in the database until it's rediscovered in scope.
 
 `devperf repos scope` shows the file in use and how many known repos it matches (`repos list` and
 `setup doctor` say the same). `devperf repos scope --from-roster [--since DATE] [--source]
