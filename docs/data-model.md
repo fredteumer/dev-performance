@@ -229,7 +229,7 @@ erDiagram
     }
     work_items {
         int repo_id FK
-        text key "gh:org/repo#12 | ado:123"
+        text key "gh:org/repo#12 (current name) | ado:123"
         text type
         text state
         text state_category "Proposed | InProgress | Resolved | Completed | Removed"

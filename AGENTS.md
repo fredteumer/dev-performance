@@ -321,7 +321,7 @@ checklist and the commands left (exit 0); Ctrl-C or EOF exits 130.
 - 📚 A repo is one row per platform ID (`external_id`), so a rename updates `full_name` in place.
   What is keyed by the name (watermarks, 🐙 issue keys `gh:<name>#<n>`, PR links to them) moves
   with it in `repos.follow_rename`, in the same transaction; anything new keyed by a repo name
-  goes there too.
+  goes there too. `ux_work_items_gh_issue` keeps one row per GitHub issue (`repo_id`, `number`).
 - Raw API pages go to `<data home>/raw/<source>/<scope>/run-NNNNN/` (gzipped, gitignored).
   Don't store bodies of PRs, issues or comments in the DB; store lengths/flags only.
 - Tokens come from the existing `gh` / `az` logins at runtime and are never written to disk.

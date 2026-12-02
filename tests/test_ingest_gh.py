@@ -454,3 +454,70 @@ def test_case_only_rename_moves_keys_links_and_marks_without_losing_them(conn):
     marks = conn.execute("SELECT scope FROM watermarks WHERE source = 'gh'").fetchall()
     assert [r[0] for r in marks] == ["acme/Foo"]
     assert get_watermark(conn, "gh", "acme/Foo", "pulls") == "2026-02-03T00:00:00Z"
+
+
+def test_migration_0017_removes_rename_duplicates_and_keeps_the_rest(conn):
+    """Seed what a repo renamed acme/old_name → acme/old-name → acme/new-name left behind, then
+    apply 0017 again."""
+    from devperf.ingest.common import get_watermark, set_watermark
+
+    conn.execute("DROP INDEX ux_work_items_gh_issue")
+    conn.execute("DELETE FROM schema_migrations WHERE version LIKE '0017%'")
+    conn.execute("UPDATE repos SET full_name = 'acme/new-name', name = 'new-name' WHERE id = 1")
+    conn.execute(
+        "INSERT INTO repos (id, source, org, name, full_name, external_id, first_seen_at, "
+        "last_seen_at) VALUES (2, 'gh', 'acme', 'other', 'acme/other', 'R2', 'x', 'x')"
+    )
+    ids = Identities(conn, "gh")
+    for name, number, title in [
+        ("acme/old_name", 45, "old"),
+        ("acme/old-name", 45, "older"),
+        ("acme/new-name", 45, "current"),  # 45: two duplicates of the current row
+        ("acme/old_name", 46, "stale"),
+        ("acme/old-name", 46, "fresh"),  # 46: never pulled under the current name
+        ("acme/new-name", 47, "untouched"),
+    ]:
+        gh.store_issue(conn, ids, 1, name, issue_node(number, title))
+    gh.store_issue(conn, ids, 2, "acme/other", issue_node(3, "other repo"))
+    conn.execute("UPDATE work_items SET fetched_at = '2026-01-01' WHERE title = 'stale'")
+    conn.execute("UPDATE work_items SET fetched_at = '2026-02-01' WHERE title = 'fresh'")
+    refs = [("acme/old-name", 45), ("acme/old_name", 46), ("acme/other", 3)]
+    gh.store_pr(
+        conn,
+        ids,
+        1,
+        pr_node(
+            closingIssuesReferences={
+                "nodes": [{"number": n, "repository": {"nameWithOwner": r}} for r, n in refs]
+            }
+        ),
+    )
+    set_watermark(conn, "gh", "acme/old_name", "issues", "2026-01-01T00:00:00Z")
+    set_watermark(conn, "gh", "acme/old-name", "issues", "2026-01-15T00:00:00Z")
+    set_watermark(conn, "gh", "acme/old-name", "commits", "2026-01-15T00:00:00Z")
+    set_watermark(conn, "gh", "acme/new-name", "issues", "2026-02-01T00:00:00Z")
+    set_watermark(conn, "gh", "acme/other", "issues", "2026-02-01T00:00:00Z")
+    conn.commit()
+
+    assert [v for v in db.migrate(conn) if v.startswith("0017")]
+
+    rows = conn.execute("SELECT key, title FROM work_items ORDER BY key").fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("gh:acme/new-name#45", "current"),
+        ("gh:acme/new-name#46", "fresh"),
+        ("gh:acme/new-name#47", "untouched"),
+        ("gh:acme/other#3", "other repo"),
+    ]
+    links = conn.execute("SELECT target_key FROM pr_links WHERE kind = 'closes' ORDER BY 1")
+    assert [r[0] for r in links] == [
+        "gh:acme/new-name#45",
+        "gh:acme/new-name#46",
+        "gh:acme/other#3",
+    ]
+    marks = conn.execute("SELECT scope, entity, value FROM watermarks ORDER BY 1, 2").fetchall()
+    assert [tuple(r) for r in marks] == [
+        ("acme/new-name", "commits", "2026-01-15T00:00:00Z"),  # moved over: none under the new name
+        ("acme/new-name", "issues", "2026-02-01T00:00:00Z"),  # kept: the new name's own
+        ("acme/other", "issues", "2026-02-01T00:00:00Z"),
+    ]
+    assert get_watermark(conn, "gh", "acme/old_name", "issues") is None
