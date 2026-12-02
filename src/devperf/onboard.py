@@ -268,6 +268,9 @@ def scope_status() -> Status:
         return Status(TODO, f"no scope file ({path}): every repo would be pulled")
     if scope.empty:
         return Status(TODO, f"{path} has no patterns, so pulls refuse it: add repos or delete it")
+    if missing := repos_cmd.unpulled_platforms(scope):
+        lines = " or ".join(f"{s}:*/*" for s in missing)
+        return Status(TODO, f"{path} leaves out every {' and '.join(missing)} repo: add {lines}")
     return Status(DONE, f"{path}: {len(scope.includes)} include · {len(scope.excludes)} exclude")
 
 
@@ -898,12 +901,14 @@ def run_scope(io: IO) -> None:
     if add:
         scoping.append(path, add, repos_cmd.scope_header(None))
         console.print(f"✅ 📚 added {len(add)} repos to {path}", soft_wrap=True)
+    after = scoping.load(path)
     if how == "edit":
         io.edit(path)
         after = scoping.load(path)
         for w in after.warnings if after else []:
             console.print(f"⚠️ 📚 {escape(w)}")
         console.print(repos_cmd.scope_line(conn, after), soft_wrap=True)
+    repos_cmd.warn_unpulled(after)
 
 
 def run_settings(io: IO) -> None:

@@ -87,8 +87,9 @@ platform.
 
 ⚠️ Once the file has any include line, a platform no include line names (no unprefixed line and
 none with its prefix) has **every** repo out of scope, so nothing from it is pulled. After
-`--from-roster` writes the file, and whenever `devperf repos scope` shows it, a configured platform
-in that state gets a ⚠️. Add `gh:*/*` or `ado:*/*` to keep all of that platform's repos (a bare
+`--from-roster` writes the file (or, with `--dry-run`, would), whenever `devperf repos scope`
+shows it, and in `devperf onboard` (whose scope step stays to do), a configured platform in that
+state gets a ⚠️. Add `gh:*/*` or `ado:*/*` to keep all of that platform's repos (a bare
 `gh:*` is malformed: a pattern needs the slash).
 
 | | 🐙 GitHub (GraphQL) | 🔷 Azure DevOps (REST, per project) |
