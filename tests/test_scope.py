@@ -754,7 +754,7 @@ def test_from_roster_adds_pulled_repos_the_platform_missed_and_warns_a_platform_
     )
     assert result.exit_code == 0, result.output
     out = said(result)
-    assert "4 repos with roster PRs since 2026-06-01 (4 only in data already pulled)" in out
+    assert "4 repos roster people worked in since 2026-06-01 (4 only in data already pulled)" in out
     assert "gone_acme" not in out  # departed: the account being gone is expected
     assert "1 departed people's logins weren't found on GitHub (expected)" in out
     assert scope_file.read_text().endswith("gh:acme/API\ngh:acme/lib\ngh:acme/tools\ngh:acme/web\n")
@@ -774,6 +774,33 @@ def test_a_login_that_isnt_departed_still_warns(conn, orgs, monkeypatch):
         gh_fake, {"jdoe_acme"}, date(2026, 6, 1), TODAY, repos_cmd.departed_logins(conn, TODAY)
     )
     assert problems == ["jdoe_acme: GraphQL: Could not resolve to a User"]
+
+
+def test_a_dry_run_says_what_the_file_would_leave_out(conn, orgs, monkeypatch, scope_file):
+    pulled_team(conn)
+    monkeypatch.setattr(ado, "client", lambda: FakeAdo(LISTING))
+    monkeypatch.setattr(repos_cmd, "open_db", lambda: conn)
+    result = runner.invoke(
+        app, ["repos", "scope", "--from-roster", "--source", "ado", "--dry-run"], env=WIDE
+    )
+    assert result.exit_code == 0, result.output
+    assert "would have no line that can match 🐙 gh repos, so none would be pulled" in said(result)
+    assert not scope_file.exists()
+
+
+def test_other_errors_for_a_departed_login_still_warn(conn, orgs, monkeypatch):
+    pulled_team(conn)
+
+    def broken(c, login, *a):
+        raise HttpError("HTTP 502: Bad Gateway", 502)
+
+    monkeypatch.setattr(github, "contributed_repos", broken)
+    departed = repos_cmd.departed_logins(conn, TODAY)
+    assert departed == {"gone_acme"}
+    _, problems = repos_cmd.gh_roster_repos(
+        FakeGitHub(), {"gone_acme"}, date(2026, 6, 1), TODAY, departed
+    )
+    assert problems == ["gone_acme: HTTP 502: Bad Gateway"]
 
 
 def test_unpulled_names_platforms_no_include_line_can_match(tmp_path):

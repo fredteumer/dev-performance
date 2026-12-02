@@ -310,7 +310,7 @@ def gh_roster_repos(
         try:
             got, capped, hidden = github.contributed_repos(c, login, node, since, until)
         except HttpError as e:
-            if login in departed:
+            if login in departed and "Could not resolve to a User" in str(e):
                 gone += 1
             else:
                 problems.append(f"{login}: {e}")
@@ -407,7 +407,7 @@ def roster_repos(
         only_pulled = sum(1 for name in pulled if name.lower() not in seen)
         got = merge_found(pulled, got)
         extra = f" ({only_pulled} only in data already pulled)" if only_pulled else ""
-        console.print(f"{emoji} 👥 {len(got)} repos with roster PRs since {day}{extra}")
+        console.print(f"{emoji} 👥 {len(got)} repos roster people worked in since {day}{extra}")
         for name, kinds in got.items():
             found[src, name] = kinds
     return found, failed
@@ -427,13 +427,22 @@ def preview_additions(
     return add, f" · {len(excluded)} excluded by ! lines" if excluded else "", kept
 
 
-def warn_unpulled(scope: Scope | None, adding: list[scoping.Entry] = ()) -> None:
-    """⚠️ Say when the scope file leaves a configured platform with no include line at all."""
-    for src in scoping.unpulled(scope, [s for s in ("gh", "ado") if org(s)], adding):
-        path = scope.path if scope else config.repos_file()
+def unpulled_platforms(scope: Scope | None, adding: list[scoping.Entry] = ()) -> list[str]:
+    """Configured platforms the scope file (with `adding` appended) has no include line for."""
+    return scoping.unpulled(scope, [s for s in ("gh", "ado") if org(s)], adding)
+
+
+def warn_unpulled(
+    scope: Scope | None, adding: list[scoping.Entry] = (), would: bool = False
+) -> None:
+    """⚠️ Say when the scope file leaves a configured platform with no include line at all
+    (`would`: it isn't written yet, as on a dry run)."""
+    path = scope.path if scope else config.repos_file()
+    has, are = ("would have", "would be") if would else ("has", "are")
+    for src in unpulled_platforms(scope, adding):
         err.print(
-            f"⚠️ 📚 {path} has no line that can match {SOURCE_EMOJI[src]} {src} repos, so none"
-            f" are pulled; add a line `{src}:*/*` to keep them all",
+            f"⚠️ 📚 {path} {has} no line that can match {SOURCE_EMOJI[src]} {src} repos, so none"
+            f" {are} pulled; add a line `{src}:*/*` to keep them all",
             soft_wrap=True,
         )
 
@@ -463,7 +472,7 @@ def _from_roster(conn, source: Source, since: str | None, dry_run: bool) -> None
         console.print(
             f"✅ 📚 nothing to add to {path} ({kept} already in scope{skipped})", soft_wrap=True
         )
-    warn_unpulled(current, add)
+    warn_unpulled(current, add, would=dry_run)
     if failed:
         raise typer.Exit(code=1)
 

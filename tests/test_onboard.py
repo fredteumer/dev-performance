@@ -771,11 +771,30 @@ def test_skips_you_mean_are_kept_so_a_rerun_reaches_all_set(world, roster_db, mo
     assert scope.detail == "you chose: pull every repo · undo: devperf onboard --step scope"
 
     # Setting it up after all clears the mark.
-    world.found = {("gh", "acme/api"): {"opened"}}
+    world.found = {("gh", "acme/api"): {"opened"}, ("ado", "Alpha/api"): {"opened"}}
     io = ScriptedIO(("Look up the repos", ""), ("Scope file", "accept"))
     interactive(monkeypatch, io)
     assert runner.invoke(app, ["onboard", "--step", "scope"]).exit_code == 0
     assert config.get("onboard_skipped") == "schedule"
+
+
+def test_a_scope_that_leaves_out_a_configured_platform_is_not_done(
+    world, roster_db, monkeypatch, capsys
+):
+    for key, value in (("gh_org", "acme"), ("ado_org_url", "https://dev.azure.com/acme")):
+        config.set_value(key, value)
+    runner.invoke(app, ["roster", "add", "jdoe", "--name", "J", "--gh", "jdoe"])
+    world.found = {("ado", "Alpha/api"): {"opened"}}  # GitHub found nothing
+    wizard.run_scope(ScriptedIO(("Look up the repos", ""), ("Scope file", "accept")))
+    said = capsys.readouterr()
+    out = " ".join((said.out + said.err).split())
+    assert "no line that can match 🐙 gh repos, so none are pulled; add a line `gh:*/*`" in out
+    status = wizard.scope_status()
+    assert status.state == "to do" and status.detail.endswith(
+        "leaves out every gh repo: add gh:*/*"
+    )
+    config.repos_file().write_text(config.repos_file().read_text() + "gh:*/*\n")
+    assert wizard.scope_status().state == "done"
 
 
 def test_the_daily_job_warns_when_it_would_do_the_first_full_pull(world, capsys):
