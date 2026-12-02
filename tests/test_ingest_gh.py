@@ -1,0 +1,371 @@
+from pathlib import Path
+
+import pytest
+
+from devperf import db
+from devperf.ingest import gh
+from devperf.ingest.common import Identities, link_reverts
+
+
+@pytest.fixture
+def conn():
+    c = db.connect(Path(":memory:"))
+    db.migrate(c)
+    c.execute(
+        "INSERT INTO repos (id, source, org, name, full_name, external_id, first_seen_at, "
+        "last_seen_at) VALUES (1, 'gh', 'acme', 'foo', 'acme/foo', 'R1', 'x', 'x')"
+    )
+    return c
+
+
+def user(login, typename="User"):
+    return {"__typename": typename, "login": login}
+
+
+def pr_node(**overrides):
+    node = {
+        "id": "PR_1",
+        "number": 7,
+        "title": "Add retry",
+        "url": "u",
+        "state": "MERGED",
+        "isDraft": False,
+        "createdAt": "2026-02-01T10:00:00Z",
+        "updatedAt": "2026-02-03T00:00:00Z",
+        "closedAt": "2026-02-03T00:00:00Z",
+        "mergedAt": "2026-02-03T00:00:00Z",
+        "baseRefName": "main",
+        "headRefName": "feat",
+        "additions": 10,
+        "deletions": 2,
+        "changedFiles": 1,
+        "body": "Fixes ab#4512",
+        "author": user("alice"),
+        "mergedBy": user("bob"),
+        "assignees": {"nodes": [{"login": "carol"}]},
+        "closingIssuesReferences": {
+            "nodes": [{"number": 3, "repository": {"nameWithOwner": "acme/foo"}}]
+        },
+        "comments": {
+            "totalCount": 1,
+            "nodes": [
+                {
+                    "id": "C1",
+                    "createdAt": "2026-02-02T00:00:00Z",
+                    "bodyText": "lgtm?",
+                    "author": user("dependabot", "Bot"),
+                },
+            ],
+        },
+        "reviews": {
+            "totalCount": 2,
+            "nodes": [
+                {
+                    "id": "RV1",
+                    "state": "CHANGES_REQUESTED",
+                    "submittedAt": "2026-02-02T09:00:00Z",
+                    "createdAt": "2026-02-02T09:00:00Z",
+                    "bodyText": "",
+                    "author": user("bob"),
+                    "comments": {
+                        "totalCount": 2,
+                        "nodes": [
+                            {
+                                "id": "IC1",
+                                "createdAt": "2026-02-02T09:00:00Z",
+                                "bodyText": "nit",
+                                "replyTo": None,
+                                "author": user("bob"),
+                            },
+                            {
+                                "id": "IC2",
+                                "createdAt": "2026-02-02T10:00:00Z",
+                                "bodyText": "done",
+                                "replyTo": {"id": "IC1"},
+                                "author": user("alice"),
+                            },
+                        ],
+                    },
+                },
+                {
+                    "id": "RV2",
+                    "state": "PENDING",
+                    "submittedAt": None,
+                    "createdAt": "x",
+                    "bodyText": "",
+                    "author": user("dave"),
+                    "comments": {"totalCount": 0, "nodes": []},
+                },
+            ],
+        },
+        "timelineItems": {
+            "pageInfo": {"hasNextPage": False},
+            "nodes": [
+                {
+                    "__typename": "ReviewRequestedEvent",
+                    "createdAt": "2026-02-01T12:00:00Z",
+                    "actor": user("alice"),
+                    "requestedReviewer": {"__typename": "Team", "slug": "core"},
+                },
+                {
+                    "__typename": "ReadyForReviewEvent",
+                    "createdAt": "2026-02-01T11:00:00Z",
+                    "actor": user("alice"),
+                },
+                {
+                    "__typename": "PullRequestCommit",
+                    "commit": {
+                        "oid": "abc",
+                        "committedDate": "2026-02-02T11:00:00Z",
+                        "authoredDate": "2026-02-02T11:00:00Z",
+                        "author": {"user": {"login": "alice"}},
+                    },
+                },
+            ],
+        },
+    }
+    node.update(overrides)
+    return node
+
+
+def test_store_pr_is_idempotent_and_keeps_the_timeline(conn):
+    ids = Identities(conn, "gh")
+    gh.store_pr(conn, ids, 1, pr_node())
+    gh.store_pr(conn, ids, 1, pr_node(title="Renamed"))
+
+    pr = conn.execute("SELECT * FROM pull_requests").fetchone()
+    assert (pr["title"], pr["state"], pr["created_as_draft"]) == ("Renamed", "merged", 1)
+    assert conn.execute("SELECT COUNT(*) FROM pull_requests").fetchone()[0] == 1
+
+    kinds = [r[0] for r in conn.execute("SELECT kind FROM pr_events ORDER BY at")]
+    assert kinds == ["ready_for_review", "review_requested", "committed"]
+    team = conn.execute("SELECT subject_team FROM pr_events WHERE kind = 'review_requested'")
+    assert team.fetchone()[0] == "core"
+
+    # PENDING reviews are skipped; inline replies are threaded to their root comment.
+    assert [r[0] for r in conn.execute("SELECT state FROM reviews")] == ["changes_requested"]
+    replies = conn.execute("SELECT thread_id, is_reply FROM pr_comments WHERE kind = 'inline'")
+    assert sorted(tuple(r) for r in replies) == [("IC1", 0), ("IC1", 1)]
+
+    links = sorted(tuple(r) for r in conn.execute("SELECT target_key, kind FROM pr_links"))
+    assert links == [("ado:4512", "mentions"), ("gh:acme/foo#3", "closes")]
+
+    bot = conn.execute("SELECT is_bot FROM identities WHERE external_id = 'dependabot'")
+    assert bot.fetchone()[0] == 1
+
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_revert_button_pr_links_the_pr_it_reverts(conn):
+    ids = Identities(conn, "gh")
+    body = "Reverts acme/foo#7\r\n\r\nBroke the build. Also see other/repo#9."
+    gh.store_pr(conn, ids, 1, pr_node(id="PR_9", number=9, title='Revert "Add retry"', body=body))
+    # a `Reverts` line naming another repo isn't a link into this one
+    gh.store_pr(conn, ids, 1, pr_node(id="PR_10", number=10, body="Reverts other/repo#7"))
+    rows = conn.execute("SELECT number, reverts_pr FROM pull_requests ORDER BY number")
+    assert [tuple(r) for r in rows] == [(9, 7), (10, None)]
+
+
+def test_revert_title_is_matched_to_the_merged_pr_even_if_pulled_later(conn):
+    ids = Identities(conn, "gh")
+    revert = pr_node(
+        id="PR_9", number=9, title='Revert "Add retry"', body="", createdAt="2026-02-04T00:00:00Z"
+    )
+    gh.store_pr(conn, ids, 1, revert)  # newest first: the revert arrives before the original
+    gh.store_pr(conn, ids, 1, pr_node(body=""))
+    link_reverts(conn, [1])
+    rows = conn.execute("SELECT number, reverts_pr FROM pull_requests ORDER BY number")
+    assert [tuple(r) for r in rows] == [(7, None), (9, 7)]
+    # a re-pull keeps the link (the body says nothing, the title still matches)
+    gh.store_pr(conn, ids, 1, revert)
+    link_reverts(conn, [1])
+    assert conn.execute("SELECT reverts_pr FROM pull_requests WHERE number = 9").fetchone()[0] == 7
+
+
+def test_revert_titles_naming_a_merge_or_squash_commit_link_that_pr(conn):
+    conn.execute(
+        "INSERT INTO repos (id, source, org, name, full_name, external_id, first_seen_at, "
+        "last_seen_at) VALUES (2, 'gh', 'acme', 'bar', 'acme/bar', 'R2', 'x', 'x')"
+    )
+    ids = Identities(conn, "gh")
+    gh.store_pr(conn, ids, 1, pr_node(body=""))  # #7 "Add retry", merged
+    gh.store_pr(conn, ids, 1, pr_node(id="PR_5", number=5, title="Fix bug (#3)", body=""))
+    titles = {
+        9: 'Revert "Merge pull request #7 from acme/feat"',
+        10: 'Revert "Add retry (#7)"',  # squash commit subject: no PR has that title
+        11: 'Revert "Fix bug (#3)"',  # a PR has that exact title: it wins over #3
+        12: 'Revert "Merge pull request #99 from acme/gone"',  # not pulled (yet)
+    }
+    for n, title in titles.items():
+        node = pr_node(id=f"PR_{n}", number=n, title=title, body="")
+        gh.store_pr(conn, ids, 1, {**node, "createdAt": "2026-02-04T00:00:00Z"})
+    other = pr_node(id="PR_B", number=13, title='Revert "Add retry"', body="")
+    gh.store_pr(conn, ids, 2, {**other, "createdAt": "2026-02-04T00:00:00Z"})
+    link_reverts(conn, [1])
+    rows = conn.execute("SELECT repo_id, number, reverts_pr FROM pull_requests WHERE number > 8")
+    assert sorted(tuple(r) for r in rows) == [
+        (1, 9, 7),
+        (1, 10, 7),
+        (1, 11, 5),
+        (1, 12, None),
+        (2, 13, None),  # only the repo just pulled is linked
+    ]
+
+
+def test_revert_commit_stores_only_the_reverted_sha(conn):
+    ids = Identities(conn, "gh")
+    node = {
+        "oid": "f" * 40,
+        "authoredDate": "2026-02-05T00:00:00Z",
+        "committedDate": "2026-02-05T00:00:00Z",
+        "message": f'Revert "Add retry"\n\nThis reverts commit {SHA}, reversing\nchanges to x.',
+        "author": {"email": "a@example.org", "name": "Alice", "user": {"login": "alice"}},
+        "associatedPullRequests": {"nodes": []},
+    }
+    gh.store_commit(conn, ids, 1, node)
+    gh.store_commit(conn, ids, 1, {**node, "oid": "e" * 40, "message": "Add retry"})
+    rows = conn.execute("SELECT sha, reverts_sha FROM commits ORDER BY sha DESC")
+    assert [tuple(r) for r in rows] == [("f" * 40, SHA), ("e" * 40, None)]
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(commits)")]
+    assert "message" not in cols
+
+
+def test_pr_converted_to_draft_first_was_not_created_as_draft():
+    events = [("converted_to_draft", "t1"), ("ready_for_review", "t2")]
+    assert gh.created_as_draft(events, is_draft_now=False) is False
+    assert gh.created_as_draft([], is_draft_now=True) is True
+
+
+def test_data_status_runs_on_an_empty_db(tmp_path):
+    from typer.testing import CliRunner
+
+    from devperf.cli import app
+
+    result = CliRunner().invoke(app, ["--db", str(tmp_path / "t.db"), "db", "init"])
+    assert result.exit_code == 0, result.output
+    result = CliRunner().invoke(app, ["--db", str(tmp_path / "t.db"), "data", "status"])
+    assert result.exit_code == 0, result.output
+
+
+# 🌿 Squash merges: a squash-merged PR's own commits count instead of the one squash commit.
+
+
+def gh_commit(oid, login, at="2026-02-02T11:00:00Z"):
+    return {
+        "oid": oid,
+        "authoredDate": at,
+        "committedDate": at,
+        "author": {"email": f"{login}@example.org", "name": login, "user": {"login": login}},
+    }
+
+
+def landed(oid, login, pr=7):
+    """A landed commit as the history query returns it (associated with PR `pr`)."""
+    prs = {"nodes": [{"number": pr}] if pr else []}
+    return {**gh_commit(oid, login, "2026-02-03T00:00:00Z"), "associatedPullRequests": prs}
+
+
+def merged_pr(merge_oid, parents, own):
+    return pr_node(
+        mergeCommit={"oid": merge_oid, "parents": {"totalCount": parents}},
+        commits={"totalCount": len(own), "nodes": [{"commit": c} for c in own]},
+    )
+
+
+OWN = [gh_commit("c1", "alice"), gh_commit("c2", "alice"), gh_commit("c3", "bob")]
+
+
+def test_merged_pr_keeps_its_merge_commit_and_squash_candidates_their_own_commits(conn):
+    ids = Identities(conn, "gh")
+    for _ in range(2):  # idempotent
+        gh.store_pr(conn, ids, 1, merged_pr("S", 1, OWN))
+    pr = conn.execute("SELECT merge_sha, merge_parents FROM pull_requests").fetchone()
+    assert tuple(pr) == ("S", 1)
+    own = conn.execute(
+        "SELECT c.sha, i.external_id, c.author_email FROM pr_commits c"
+        " JOIN identities i ON i.id = c.author_id ORDER BY c.sha"
+    )
+    assert [tuple(r) for r in own] == [
+        ("c1", "alice", "alice@example.org"),
+        ("c2", "alice", "alice@example.org"),
+        ("c3", "bob", "bob@example.org"),
+    ]
+    gh.store_pr(conn, ids, 1, merged_pr("M", 2, OWN))  # a merge commit: not needed
+    assert conn.execute("SELECT COUNT(*) FROM pr_commits").fetchone()[0] == 0
+
+
+# 📊 Commit credit (m_contributions)
+
+
+def commit_credit(conn):
+    rows = conn.execute(
+        "SELECT i.external_id, COUNT(*) FROM m_contributions m JOIN identities i"
+        " ON i.id = m.identity_id WHERE kind = 'commit' GROUP BY 1 ORDER BY 1"
+    )
+    return {r[0]: r[1] for r in rows}
+
+
+def test_squash_pr_credits_its_three_commits_not_the_squash_commit(conn):
+    ids = Identities(conn, "gh")
+    for _ in range(2):  # re-ingesting the PR and its commits changes nothing
+        gh.store_pr(conn, ids, 1, merged_pr("S", 1, OWN))
+        gh.store_commit(conn, ids, 1, landed("S", "alice"))
+    assert commit_credit(conn) == {"alice": 2, "bob": 1}
+    assert conn.execute("SELECT COUNT(*) FROM pr_commits").fetchone()[0] == 3
+
+
+def test_merge_commit_pr_counts_branch_commits_not_the_merge_commit(conn):
+    ids = Identities(conn, "gh")
+    gh.store_pr(conn, ids, 1, merged_pr("M", 2, OWN))
+    for oid, login in [("c1", "alice"), ("c2", "alice"), ("c3", "bob"), ("M", "carol")]:
+        gh.store_commit(conn, ids, 1, landed(oid, login))
+    assert commit_credit(conn) == {"alice": 2, "bob": 1}
+    assert conn.execute("SELECT COUNT(*) FROM pr_commits").fetchone()[0] == 0
+
+
+def test_rebase_merged_pr_is_not_double_counted(conn):
+    ids = Identities(conn, "gh")
+    # Rebasing rewrites c1..c3 as r1..r3; the last one is the PR's merge commit.
+    gh.store_pr(conn, ids, 1, merged_pr("r3", 1, OWN))
+    for oid, login in [("r1", "alice"), ("r2", "alice"), ("r3", "bob")]:
+        gh.store_commit(conn, ids, 1, landed(oid, login))
+    assert commit_credit(conn) == {"alice": 2, "bob": 1}
+
+
+def test_one_commit_pr_counts_its_landed_commit_once(conn):
+    ids = Identities(conn, "gh")
+    gh.store_pr(conn, ids, 1, merged_pr("S", 1, OWN[:1]))
+    gh.store_commit(conn, ids, 1, landed("S", "alice"))
+    assert commit_credit(conn) == {"alice": 1}
+
+
+def test_squash_pr_commits_that_landed_elsewhere_count_once(conn):
+    ids = Identities(conn, "gh")
+    gh.store_pr(conn, ids, 1, merged_pr("S", 1, OWN))
+    # The same branch squashed into a second target: its commits are credited once.
+    gh.store_pr(conn, ids, 1, {**merged_pr("S2", 1, OWN), "id": "PR_2", "number": 8})
+    gh.store_commit(conn, ids, 1, landed("S", "alice"))
+    gh.store_commit(conn, ids, 1, landed("S2", "alice", pr=8))
+    gh.store_commit(conn, ids, 1, landed("c3", "bob", pr=None))  # c3 also landed directly
+    assert commit_credit(conn) == {"alice": 2, "bob": 1}
+
+
+def test_release_squash_whose_commits_landed_on_dev_counts_them_once(conn):
+    ids = Identities(conn, "gh")
+    # dev → main release PR #9, squashed. Its commits landed on dev first; c3 was pushed to dev
+    # while #9 was open, so GitHub associates it with #9.
+    gh.store_pr(conn, ids, 1, {**merged_pr("S", 1, OWN), "id": "PR_9", "number": 9})
+    gh.store_commit(conn, ids, 1, landed("c1", "alice", pr=None))
+    gh.store_commit(conn, ids, 1, landed("c2", "alice", pr=None))
+    gh.store_commit(conn, ids, 1, landed("c3", "bob", pr=9))
+    gh.store_commit(conn, ids, 1, landed("S", "carol", pr=9))
+    assert commit_credit(conn) == {"alice": 2, "bob": 1}
+
+
+def test_commits_of_prs_pulled_before_merge_info_stay_excluded(conn):
+    ids = Identities(conn, "gh")
+    gh.store_pr(conn, ids, 1, pr_node())  # no mergeCommit: as pulled before migration 0014
+    gh.store_commit(conn, ids, 1, landed("M", "carol"))
+    gh.store_commit(conn, ids, 1, landed("d1", "dave", pr=None))
+    assert commit_credit(conn) == {"dave": 1}

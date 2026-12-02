@@ -1,0 +1,66 @@
+# 🔒 Nothing about people, HR status, or pulled org data is ever committed.
+# Only code, schema/SQL, docs and *.example templates belong in git.
+
+# 🗄️ Local SQLite databases (roster, status history, pulled metrics)
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# 👥 Roster — real files stay local; commit only *.example.* templates
+roster/*
+!roster/*.example.*
+!roster/README.md
+# 📚 Repo scope file (lives in the data home; template: roster/repos.example.txt)
+repos.txt
+.repos.txt.tmp
+
+# 📊 Generated reports and exports
+reports/
+exports/
+*.csv
+*.ics
+!**/*.example.csv
+
+# 🔁 Raw API caches / scratch
+raw/
+cache/
+tmp/
+*.json.gz
+*.ndjson
+
+# 🔧 Local settings (`<data home>/config.toml`: org names, paths) and its temp file
+config.toml
+.config.toml.*.tmp
+
+# 🔒 Secrets and env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.token
+
+# 💡 Personal scratch
+WIP-*
+
+# 📓 Team Notes
+1x1/
+
+# 🧹 Editor / OS / tool noise
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log
+.venv/
+__pycache__/
+bin/.cache/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+.tool-constraints.txt

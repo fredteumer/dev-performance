@@ -1,0 +1,117 @@
+# 📦 Release: pushing a vX.Y.Z tag tests the tagged commit, builds one-file devperf binaries,
+# smoke-tests them and attaches them (+ SHA256SUMS and install.sh) to that tag's GitHub Release.
+# Run it by hand (workflow_dispatch) for a dry run: it tests and builds, and publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.1 # setup-uv publishes no floating major tag
+        with:
+          python-version: "3.12"
+          enable-cache: false # a release builds from scratch, not from another run's cache
+      - name: 🔧 uv sync
+        run: uv sync --locked
+      - name: 🧹 lint
+        run: make lint
+      - name: 🧪 test
+        run: make test
+
+  build:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-26, os: macos, arch: arm64 }
+          # PyInstaller bundles the build host's libs (libgcc_s…), so the binary needs that
+          # host's glibc or newer: build on the oldest Ubuntu runner (glibc 2.35). When GitHub
+          # retires ubuntu-22.04, build in a manylinux_2_28 container (glibc 2.28) instead.
+          - { runner: ubuntu-22.04, os: linux, arch: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      UV_PYTHON_PREFERENCE: only-managed # uv's portable Python, never the runner's
+      OS: ${{ matrix.os }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 🔧 the tag matches pyproject.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "❌ tag $GITHUB_REF_NAME, but pyproject.toml says $version: bump it first"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@v10.4.1
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: 📦 build + 🧪 smoke-test (-h, completion, doctor, db init)
+        run: make binary
+      - name: 🧪 smoke-test on a clean Ubuntu 22.04 (the documented glibc floor)
+        if: matrix.os == 'linux'
+        run: docker run --rm -v "$PWD:/src:ro" -w /src ubuntu:22.04 scripts/smoke-binary.sh dist/devperf
+      - name: 📦 name the asset
+        id: asset
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="devperf-$VERSION-$OS-$ARCH"
+          mv dist/devperf "dist/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.asset.outputs.name }}
+          path: dist/${{ steps.asset.outputs.name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' # a dry run never gets write access
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release and upload its assets
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: assets
+          merge-multiple: true
+      - name: 🔒 SHA256SUMS
+        working-directory: assets
+        run: |
+          sha256sum devperf-* > SHA256SUMS
+          cat SHA256SUMS
+          cp ../install.sh .
+      - name: 🚀 publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$tag" assets/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" assets/* -R "$GITHUB_REPOSITORY" --verify-tag \
+              --title "devperf $tag" --generate-notes
+          fi

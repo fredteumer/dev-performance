@@ -1,0 +1,35 @@
+# 🧪 Lint + tests on every pull request and push to main.
+# Linux only, to keep CI fast (macOS builds run only on release tags, in release.yml);
+# superseded runs are cancelled, and uv's cache is reused across runs.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.1 # setup-uv publishes no floating major tag
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: 🔧 uv sync
+        run: uv sync --locked
+      - name: 🧹 lint
+        run: make lint
+      - name: 🧪 test
+        run: make test

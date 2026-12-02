@@ -1,0 +1,17 @@
+# 📚 Repo scope: which repos `devperf repos discover`, `data backfill` and `data sync` touch.
+# Copy to <data home>/repos.txt (`devperf setup doctor` shows the path; DEVPERF_REPOS_FILE
+# overrides it), or let `devperf repos scope --from-roster` create and fill it.
+# Without the file every repo in the GitHub org and the ADO organization is pulled.
+#
+# One pattern per line, matched against full names, ignoring case:
+#   owner/name     a GitHub repo (owner = DEVPERF_GH_ORG)
+#   Project/repo   an Azure DevOps repo
+# A gh: or ado: prefix limits a line to one platform (no prefix = both), e.g. gh:acme/api.
+# Globs work (* ? [abc]; * also matches /). A line starting with ! excludes, after every
+# include. # starts a comment. A repo is pulled when an include matches it and no ! line does;
+# a file with only ! lines pulls every repo except those.
+
+acme/api
+acme/web-*
+Platform/*
+!Platform/sandbox-*

@@ -1,0 +1,3 @@
+handle,name,gh_login,ado_email,alt_emails,team,title,level,employment,status,effective_from,note
+jdoe,Jane Doe,jdoe_acme,jdoe@example.org,jane@personal.example,platform,Senior Software Engineer,3,fte,active,2026-01-01,
+asmith,Alex Smith,asmith_acme,asmith@example.org;as0001@example.org,,platform,Software Engineer II,2,contractor,ooo,2026-03-10,parental leave
