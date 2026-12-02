@@ -659,6 +659,137 @@ def test_gh_from_roster_asks_once_per_login_and_year(conn, orgs, monkeypatch):
     assert {v["org"] for v in gh_fake.asked} == {"O_1"}
 
 
+def pulled(
+    conn, src, full_name, *, pr_by=None, review_by=None, commit_by=None, at="2026-07-01", state=None
+):
+    """A repo with one PR, review or commit by the given identity (external id) at `at`."""
+    org_, _, name = full_name.partition("/")
+    rid = conn.execute(
+        "INSERT INTO repos (source, org, name, full_name, external_id, first_seen_at, last_seen_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        (src, org_, name, full_name, f"{src}-{full_name}", at, at),
+    ).fetchone()[0]
+    if state:
+        conn.execute(
+            "INSERT INTO repo_state (repo_id, state, effective_from, reason) VALUES (?, ?, ?, 't')",
+            (rid, state, at),
+        )
+
+    def ident(ext):
+        return conn.execute("SELECT id FROM identities WHERE external_id = ?", (ext,)).fetchone()[0]
+
+    if pr_by or review_by:
+        pid = conn.execute(
+            "INSERT INTO pull_requests (source, repo_id, number, external_id, author_id, state,"
+            " created_at, fetched_at) VALUES (?, ?, 1, ?, ?, 'open', ?, ?) RETURNING id",
+            (src, rid, f"pr-{src}-{full_name}", ident(pr_by) if pr_by else None, at, at),
+        ).fetchone()[0]
+        if review_by:
+            conn.execute(
+                "INSERT INTO reviews (pr_id, reviewer_id, state, submitted_at)"
+                " VALUES (?, ?, 'APPROVED', ?)",
+                (pid, ident(review_by), at),
+            )
+    if commit_by:
+        conn.execute(
+            "INSERT INTO commits (source, repo_id, sha, author_id, authored_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (src, rid, f"sha-{full_name}", ident(commit_by), at),
+        )
+
+
+def pulled_team(conn):
+    person(conn, "jdoe", gh="JDoe_acme", ado_upn="jdoe@example.org")
+    person(conn, "gone", gh="gone_acme")  # departed during the window: their work still counts
+    status(conn, "gone", "active", "2026-01-01", "2026-10-01")
+    status(conn, "gone", "departed", "2026-10-01")
+    conn.execute(
+        "INSERT INTO identities (source, external_id) VALUES ('gh', 'stranger_acme')"
+    )  # not on the roster
+    pulled(conn, "gh", "acme/API", pr_by="JDoe_acme")
+    pulled(conn, "gh", "acme/web", pr_by="stranger_acme", review_by="JDoe_acme")
+    pulled(conn, "gh", "acme/lib", commit_by="jdoe@example.org")  # email linked to the ADO one
+    pulled(conn, "gh", "acme/tools", pr_by="gone_acme")
+    pulled(conn, "gh", "acme/old", pr_by="JDoe_acme", at="2026-03-01")  # before the window
+    pulled(conn, "gh", "acme/stale", pr_by="stranger_acme")  # nobody on the roster
+    pulled(conn, "gh", "elsewhere/fork", pr_by="JDoe_acme")  # another org
+    pulled(conn, "gh", "acme/gone", pr_by="JDoe_acme", state="deleted")
+    pulled(conn, "ado", "Alpha/api", pr_by="jdoe@example.org")
+
+
+def test_from_roster_finds_repos_in_data_already_pulled(conn, orgs):
+    pulled_team(conn)
+    gh = repos_cmd.pulled_roster_repos(conn, "gh", "2026-06-01", TODAY)
+    assert dict(gh) == {
+        "acme/API": {"opened"},
+        "acme/web": {"reviewed"},
+        "acme/lib": {"committed"},
+        "acme/tools": {"opened"},
+    }
+    assert dict(repos_cmd.pulled_roster_repos(conn, "ado", "2026-06-01", TODAY)) == {
+        "Alpha/api": {"opened"}
+    }
+    assert "acme/old" in repos_cmd.pulled_roster_repos(conn, "gh", "2026-01-01", TODAY)
+
+
+def test_pulled_and_platform_repos_merge_whatever_the_case():
+    merged = repos_cmd.merge_found(
+        {"acme/API": {"opened"}}, {"acme/api": {"reviewed"}, "acme/x": {"committed"}}
+    )
+    assert dict(merged) == {"acme/API": {"opened", "reviewed"}, "acme/x": {"committed"}}
+
+
+def test_from_roster_adds_pulled_repos_the_platform_missed_and_warns_a_platform_drops(
+    conn, orgs, monkeypatch, scope_file
+):
+    pulled_team(conn)
+    gh_fake = FakeGitHub(fail=("gone_acme",))  # the API knows no contributions at all
+    monkeypatch.setattr(github, "client", lambda: gh_fake)
+    monkeypatch.setattr(repos_cmd, "open_db", lambda: conn)
+
+    result = runner.invoke(
+        app,
+        ["repos", "scope", "--from-roster", "--source", "gh", "--since", "2026-06-01"],
+        env=WIDE,
+    )
+    assert result.exit_code == 0, result.output
+    out = said(result)
+    assert "4 repos with roster PRs since 2026-06-01 (4 only in data already pulled)" in out
+    assert "gone_acme" not in out  # departed: the account being gone is expected
+    assert "1 departed people's logins weren't found on GitHub (expected)" in out
+    assert scope_file.read_text().endswith("gh:acme/API\ngh:acme/lib\ngh:acme/tools\ngh:acme/web\n")
+    assert "no line that can match 🔷 ado repos, so none are pulled; add a line `ado:*/*`" in out
+
+    shown = runner.invoke(app, ["repos", "scope"], env=WIDE)
+    assert "no line that can match 🔷 ado repos" in said(shown)
+    scope_file.write_text(scope_file.read_text() + "ado:*/*\n")
+    shown = runner.invoke(app, ["repos", "scope"], env=WIDE)
+    assert "no line that can match" not in said(shown)
+
+
+def test_a_login_that_isnt_departed_still_warns(conn, orgs, monkeypatch):
+    person(conn, "jdoe", gh="jdoe_acme")
+    gh_fake = FakeGitHub(fail=("jdoe_acme",))
+    found, problems = repos_cmd.gh_roster_repos(
+        gh_fake, {"jdoe_acme"}, date(2026, 6, 1), TODAY, repos_cmd.departed_logins(conn, TODAY)
+    )
+    assert problems == ["jdoe_acme: GraphQL: Could not resolve to a User"]
+
+
+def test_unpulled_names_platforms_no_include_line_can_match(tmp_path):
+    def parsed(text):
+        return scope.parse(text, tmp_path / "repos.txt")
+
+    both = ["gh", "ado"]
+    assert scope.unpulled(parsed("ado:Alpha/*\n"), both) == ["gh"]
+    assert scope.unpulled(parsed("Alpha/*\n"), both) == []  # unprefixed: both platforms
+    assert scope.unpulled(parsed("ado:Alpha/*\ngh:*/*\n"), both) == []
+    assert scope.unpulled(parsed("!acme/x\n"), both) == []  # excludes only: everything else
+    assert scope.unpulled(None, both) == []  # no file: everything
+    assert scope.unpulled(None, both, [("gh", "acme/a")]) == ["ado"]
+    assert scope.unpulled(parsed("ado:Alpha/*\n"), ["ado"]) == []  # gh not configured
+
+
 def test_from_roster_merges_into_the_file_and_dry_run_writes_nothing(
     conn, orgs, monkeypatch, scope_file
 ):
