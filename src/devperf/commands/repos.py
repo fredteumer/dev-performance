@@ -237,18 +237,83 @@ def roster_accounts(conn, src: str, since: str, today: date | None = None) -> se
     return {r[0].lower() for r in conn.execute(sql, params) if r[0]}
 
 
-def gh_roster_repos(c, logins: set[str], since: date, until: date) -> tuple[Found, list[str]]:
+DEPARTED_NOW = """
+    SELECT s.person_id FROM person_status s
+    WHERE s.status = 'departed' AND s.effective_from <= :today
+      AND (s.effective_to IS NULL OR s.effective_to > :today)
+"""
+
+
+def departed_logins(conn, today: date | None = None) -> set[str]:
+    """🐙 Lower-cased GitHub logins of people departed as of today: their accounts are often
+    removed when they leave, so the platform not knowing them is expected."""
+    sql = (
+        f"SELECT external_id FROM identities WHERE source = 'gh' AND person_id IN ({DEPARTED_NOW})"
+    )
+    params = {"today": (today or date.today()).isoformat()}
+    return {r[0].lower() for r in conn.execute(sql, params) if r[0]}
+
+
+def pulled_roster_repos(conn, src: str, since: str, today: date | None = None) -> Found:
+    """👥 Repos where roster people (the same ones as `roster_accounts`) opened a PR, reviewed
+    one or committed since `since`, from data already pulled. Commits count through any of the
+    person's identities, since a commit email links to whichever one the person has. 🐙 Only
+    the configured org's repos; repos currently marked deleted are left out."""
+    team = f"SELECT id FROM identities WHERE person_id IN ({ON_TEAM})"
+    live = "SELECT id FROM v_repo_current WHERE source = :src AND state IS NOT 'deleted'"
+    sql = f"""
+        SELECT r.full_name, 'opened' FROM pull_requests pr JOIN repos r ON r.id = pr.repo_id
+         WHERE pr.source = :src AND pr.created_at >= :since AND pr.author_id IN ({team})
+           AND r.id IN ({live})
+        UNION
+        SELECT r.full_name, 'reviewed' FROM reviews v
+          JOIN pull_requests pr ON pr.id = v.pr_id JOIN repos r ON r.id = pr.repo_id
+         WHERE pr.source = :src AND v.submitted_at >= :since AND v.reviewer_id IN ({team})
+           AND r.id IN ({live})
+        UNION
+        SELECT r.full_name, 'committed' FROM commits c JOIN repos r ON r.id = c.repo_id
+         WHERE c.source = :src AND c.authored_at >= :since AND c.author_id IN ({team})
+           AND r.id IN ({live})
+    """
+    params = {"src": src, "since": since[:10], "today": (today or date.today()).isoformat()}
+    prefix = f"{(config.get('gh_org') or '').lower()}/"
+    found: Found = defaultdict(set)
+    for name, kind in conn.execute(sql, params):
+        if src != "gh" or name.lower().startswith(prefix):
+            found[name].add(kind)
+    return found
+
+
+def merge_found(*parts: Found) -> Found:
+    """Union of repo → kinds, one entry per repo whatever the case of its name (the first
+    spelling seen wins, so pass pulled data first: it's the name the database knows)."""
+    merged: Found = defaultdict(set)
+    names: dict[str, str] = {}
+    for part in parts:
+        for name, kinds in part.items():
+            merged[names.setdefault(name.lower(), name)] |= kinds
+    return merged
+
+
+def gh_roster_repos(
+    c, logins: set[str], since: date, until: date, departed: set[str] = frozenset()
+) -> tuple[Found, list[str]]:
     """🐙 One contributions query per person (and year): repos they opened PRs in, reviewed PRs
-    in, or committed to, in the org."""
+    in, or committed to, in the org. A login in `departed` that fails is counted in one note
+    instead of a problem each."""
     found: Found = defaultdict(set)
     problems: list[str] = []
+    gone = 0
     node = github.org_id(c, config.get("gh_org"))
     prefix = f"{config.get('gh_org').lower()}/"
     for login in sorted(logins):
         try:
             got, capped, hidden = github.contributed_repos(c, login, node, since, until)
         except HttpError as e:
-            problems.append(f"{login}: {e}")
+            if login in departed:
+                gone += 1
+            else:
+                problems.append(f"{login}: {e}")
             continue
         if capped:
             problems.append(f"{login}: over {github.MAX_REPOS} repos of one kind, some missed")
@@ -260,6 +325,10 @@ def gh_roster_repos(c, logins: set[str], since: date, until: date) -> tuple[Foun
             for name in names:
                 if name.lower().startswith(prefix):
                     found[name].add(kind)
+    if gone:
+        console.print(
+            f"[dim]🐙 {gone} departed people's logins weren't found on GitHub (expected)[/]"
+        )
     return found, problems
 
 
@@ -315,21 +384,30 @@ def roster_repos(
                 f"⚠️ 👥 no roster person on the team since {day} has a {what}: {emoji} skipped"
             )
             continue
+        pulled = pulled_roster_repos(conn, src, day)
         try:
             with console.status(f"{emoji} 👥 finding repos {len(accounts)} accounts worked in…"):
                 if src == "gh":
                     got, problems = gh_roster_repos(
-                        github.client(), accounts, date.fromisoformat(day), date.today()
+                        github.client(),
+                        accounts,
+                        date.fromisoformat(day),
+                        date.today(),
+                        departed_logins(conn),
                     )
                 else:
                     got, problems = ado_roster_repos(ado.client(), accounts, iso_start(day))
         except HttpError as e:
             err.print(f"❌ {emoji} {e}")
             failed = True
-            continue
+            got, problems = {}, []
         for p in problems:
             err.print(f"⚠️ {emoji} {p}")
-        console.print(f"{emoji} 👥 {len(got)} repos with roster PRs since {day}")
+        seen = {name.lower() for name in got}
+        only_pulled = sum(1 for name in pulled if name.lower() not in seen)
+        got = merge_found(pulled, got)
+        extra = f" ({only_pulled} only in data already pulled)" if only_pulled else ""
+        console.print(f"{emoji} 👥 {len(got)} repos with roster PRs since {day}{extra}")
         for name, kinds in got.items():
             found[src, name] = kinds
     return found, failed
@@ -349,6 +427,17 @@ def preview_additions(
     return add, f" · {len(excluded)} excluded by ! lines" if excluded else "", kept
 
 
+def warn_unpulled(scope: Scope | None, adding: list[scoping.Entry] = ()) -> None:
+    """⚠️ Say when the scope file leaves a configured platform with no include line at all."""
+    for src in scoping.unpulled(scope, [s for s in ("gh", "ado") if org(s)], adding):
+        path = scope.path if scope else config.repos_file()
+        err.print(
+            f"⚠️ 📚 {path} has no line that can match {SOURCE_EMOJI[src]} {src} repos, so none"
+            f" are pulled; add a line `{src}:*/*` to keep them all",
+            soft_wrap=True,
+        )
+
+
 def scope_header(since: str | None) -> str:
     when = f"since {since}" if since else "since the backfill start"
     return f"added by devperf repos scope --from-roster on {date.today()} (PRs {when})"
@@ -357,7 +446,8 @@ def scope_header(since: str | None) -> str:
 def _from_roster(conn, source: Source, since: str | None, dry_run: bool) -> None:
     found, failed = roster_repos(conn, source, since)
     path = config.repos_file()
-    add, skipped, kept = preview_additions(found, load_scope())
+    current = load_scope()
+    add, skipped, kept = preview_additions(found, current)
     if dry_run:
         console.print(
             f"💡 📚 dry run: would add {len(add)} repos to {path}{skipped}", soft_wrap=True
@@ -373,6 +463,7 @@ def _from_roster(conn, source: Source, since: str | None, dry_run: bool) -> None
         console.print(
             f"✅ 📚 nothing to add to {path} ({kept} already in scope{skipped})", soft_wrap=True
         )
+    warn_unpulled(current, add)
     if failed:
         raise typer.Exit(code=1)
 
@@ -413,5 +504,6 @@ def scope_cmd(
             console.print(
                 f"   {len(current.includes)} include · {len(current.excludes)} exclude lines"
             )
+        warn_unpulled(current)
         return
     _from_roster(open_db(), source, since, dry_run)

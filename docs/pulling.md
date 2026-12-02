@@ -67,7 +67,14 @@ no status history); people who had left before it are skipped.
   the org: repos they opened PRs in, reviewed PRs in, or committed to (default-branch commits
   GitHub counts as their contributions). GitHub returns at most 100 repos of each kind; more
   gets a ⚠️. So do contributions in repos your token can't see
-  (`restrictedContributionsCount`), which GitHub counts but doesn't name.
+  (`restrictedContributionsCount`), which GitHub counts but doesn't name. This query can come
+  back empty for people whose work is plainly there, which is why pulled data counts too (next
+  item). A login GitHub doesn't know gets a ⚠️, except for people departed as of today, whose
+  accounts are often removed: they're counted in one dim note.
+- 👥 both platforms: data already pulled. Repos where those people opened a PR, reviewed one or
+  committed since the date (a commit through any of the person's linked identities; 🐙 only the
+  configured org's repos; repos marked deleted left out), merged with what the platform said.
+  The count line says how many came only from pulled data.
 
 New repos are appended as `gh:owner/name` or `ado:Project/repo` lines (de-duplicated per platform)
 under a dated `# added by devperf repos scope --from-roster …` comment.
@@ -77,6 +84,12 @@ permissions. With only `!` lines (everything else already in scope) nothing is a
 include would narrow the scope. `--dry-run` prints what it would add. People
 must be imported first (`devperf roster import`); it says so if nobody has an account on a
 platform.
+
+⚠️ Once the file has any include line, a platform no include line names (no unprefixed line and
+none with its prefix) has **every** repo out of scope, so nothing from it is pulled. After
+`--from-roster` writes the file, and whenever `devperf repos scope` shows it, a configured platform
+in that state gets a ⚠️. Add `gh:*/*` or `ado:*/*` to keep all of that platform's repos (a bare
+`gh:*` is malformed: a pattern needs the slash).
 
 | | 🐙 GitHub (GraphQL) | 🔷 Azure DevOps (REST, per project) |
 | --- | --- | --- |

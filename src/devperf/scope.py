@@ -151,6 +151,16 @@ def additions(scope: Scope | None, found: list[Entry]) -> list[Entry]:
     return out
 
 
+def unpulled(scope: Scope | None, platforms: list[str], adding: list[Entry] = ()) -> list[str]:
+    """Platforms in `platforms` that no include line (with `adding` appended) can match. With
+    any include line, a platform none of them names has every repo out of scope."""
+    covered = {p.source for p in scope.includes} if scope else set()
+    covered |= {src for src, _ in adding}
+    if not covered or None in covered:
+        return []
+    return [p for p in platforms if p not in covered]
+
+
 def append(path: Path, entries: list[Entry], header: str) -> None:
     """Add `entries` as `src:name` lines under a `# header` comment at the end of the file,
     keeping every existing line as it was. Creates the file (and its folder) if needed."""
