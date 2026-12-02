@@ -51,3 +51,20 @@ upgrade have no merge commit recorded and keep the old rule, so:
 Adding ⏪ and 🔁 at weight 2 moved every score, for past periods too (rank is recomputed from
 the views each time). Re-check the 🎯 level targets with `devperf report rank --levels` and
 `devperf report curve`, and reset any that are now off with `devperf roster target`.
+
+## Renamed GitHub repos (📋 duplicate issues)
+
+Renaming a GitHub repo used to store its issues again under the new name, so each issue counted
+once per name the repo had in 📋 closed and 🧹 triaged, and PR links written under an old name
+stopped matching. Renames now carry over (see [pulling](pulling.md)), and a migration that runs on
+its own cleans up the database: it deletes the duplicate issue rows, keys the rest by the repo's
+current name, moves PR → issue links and watermarks to it, and drops GitHub watermarks for names
+no repo has any more. If you had renamed repos:
+
+- 📋 closed and 🧹 triaged go down for the people who closed issues in them, in past periods too,
+  and 📋 ticket → PR can gain rows whose links resolve again;
+- 📋 closed is a rank input (🧹 triaged counts as closed), so scores move: re-check the 🎯 level
+  targets as above.
+
+To keep a copy from before, back up the database before upgrading:
+`sqlite3 devperf.db ".backup 'devperf.db.bak'"` in your data home.
