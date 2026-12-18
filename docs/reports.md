@@ -38,9 +38,9 @@ devperf report person jdoe --last 1m --by week --format md > ~/1on1-jdoe.md
 | --- | --- |
 | `contributions` | one row per person (GitHub and ADO summed; `src` says which, e.g. `ado+gh`; use `--source` for one platform): landed commits (PR merge and squash commits excluded; that work counts as a merged PR; a squash-merged PR's own commits count instead, once per SHA), PRs opened/merged, reviews of other people's PRs, work items closed (credited to the assignee, else the closer), 🧹 triaged (issues closed as not planned / duplicate, ADO items moved to Removed; credited to whoever closed them) and created, plus `Σ total`; grouped by person it's sorted by `total` unless you pass `--sort` |
 | `reviews` | reviews given, how many carried comments, and comments/threads left on other people's PRs |
-| `review-speed` | per reviewer: individual review requests (self-added ADO reviewers excluded), % answered, time to first review (median, avg, p75) and to a decision. "When I'm tagged, how fast do I review?" 🔷 Reviewers a branch policy added (the add was made by ADO's service identity, a group or nobody) count only if they voted on the PR; ones who never vote aren't unanswered requests. If someone re-adds them by hand it's a normal request, timed from that add. Reviewers already on the PR when it went up for review stay normal requests: ADO doesn't say whether the author or a policy put them there, nor tell author-marked from policy-required reviewers |
+| `review-speed` | per reviewer: individual review requests (self-added ADO reviewers excluded), % answered, time to first review (median, avg, p75) and to a decision. "When I'm tagged, how fast do I review?" Requests made while a PR is in draft start their clock when the PR is next marked ready (requests on PRs still in draft are omitted; an early review before ready counts as 0h). 🔷 Reviewers a branch policy added (the add was made by ADO's service identity, a group or nobody) count only if they voted on the PR; ones who never vote aren't unanswered requests. If someone re-adds them by hand it's a normal request, timed from that add. Reviewers already on the PR when it went up for review stay normal requests: ADO doesn't say whether the author or a policy put them there, nor tell author-marked from policy-required reviewers |
 | `open-to-request` | per author: how long a PR took to go up for review. 🐙 GitHub: PR opened → first review request (self-added reviewers aren't requests). 🔷 ADO: draft → published, because ADO adds the reviewers when a PR is published, so "first request" would be ≈ 0; PRs created as non-drafts count as 0, drafts never published as never requested. Most ADO PRs start non-draft, so the median and even the p75 are often 0h; the spread among drafts (`--source ado`, the `drafts` column) is what to read. On ADO `% requested` means "% published": a non-draft PR with no reviewers counts as requested. `drafts` counts PRs created as drafts |
-| `review-rounds` | per PR author, over merged PRs: % merged unreviewed, then for reviewed PRs the average and median reviews before merge, distinct reviewers, comments received, % pushed back and average push-back cycles (changes requested / waiting for author / rejected). "How much review does my PR go through before it merges?" The cycles average is the 🔁 rank input |
+| `review-rounds` | per PR author, over merged PRs: % merged unreviewed, then for reviewed PRs the average and median reviews before merge, distinct reviewers, comments received, % pushed back and average push-back cycles (changes requested / waiting for author / rejected once live; draft-phase reviews are excluded). "How much review does my PR go through before it merges?" The cycles average is the 🔁 rank input |
 | `merge-time` | per author: time to merge and the share spent in each phase (below). 🔷 ADO's approved → merged wait is split into `CI`, `policy` and `→merge` (people); 🐙 GitHub PRs, and ADO PRs pulled before pipelines were, keep it whole as `appr→merge`. `--prs N` lists the slowest PRs with hours per phase |
 | `ticket-to-pr` | per PR author: ticket created / went Active → first linked PR. Retro-linked tickets (created after the PR) are counted but kept out of the medians |
 | `reverts` | ⏪ per author of the work that got reverted (not the reverter): reverted PRs and commits, how many they reverted themselves, time from the original merge to the revert merge (median/p75), and what got reverted. A PR counts when a merged revert PR undid it, or a landed `git revert` of one of its commits (its merge or squash commit included) did; that's credited to the PR's author, not whoever made the merge commit. A commit counts when it shipped outside any PR and was reverted. Only the first revert counts. Reverting a revert isn't counted, so work put back that way and reverted again isn't counted either (an undercount). Bucketed by when the revert landed; sorted by `reverted` per person. The ⏪ rank input instead puts each reverted PR in the period it merged (`m_pr_reverted`) |
@@ -97,7 +97,8 @@ Time to merge is split at these milestones, so the number comes with its cause:
 
 ```mermaid
 flowchart LR
-    C([created]) -->|draft · author| R([ready])
+    S([first commit]) -->|coding · author| C([created])
+    C -->|draft · author| R([ready])
     R -->|→req · author| Q([review requested])
     Q -->|wait rev · reviewer| F([first review<br/>by someone else])
     F -->|on author: changes requested → next push<br/>re-rev: the rest · reviewer| A([last approval])
@@ -129,12 +130,12 @@ Medians and p75 are computed in Python (SQLite has none); all row-level definiti
 
 `devperf report rank` ranks each person in the active roster over the whole window by default
 (from where history starts to now: `backfill_since` if set, else the earliest full backfill). Use `--last 30d` for the last 30 days or `--by month`
-for monthly rankings. It uses ten weighted inputs (table below): eight volume and ⏱️ speed
-inputs at weight 1, and two quality inputs, ⏪ reverts and 🔁 push-back, at weight 2 each,
-because counts are easy to game. Each person is scored two ways within each period's cohort:
+for monthly rankings. It uses twelve weighted inputs (table below) shaped around **Quality > Speed > Open**:
+two quality inputs (⏪ reverts and 🔁 push-back) and end-to-end delivery speed (⏱️ `commit→merge`) at weight 2 each,
+eight volume/speed/openness inputs at weight 1, and 📝 `draft PRs` at weight 0.5 as a light boost for building in the open. Each person is scored two ways within each period's cohort:
 
 - 🏆 **score** (what rank sorts by), IQ-style: each input becomes a z-score (⏱️ inputs are
-  log-scaled; ⏪ and 🔁 use a fixed scale, see below; ⏱️, ⏪ and 🔁 are flipped so lower is
+  log-scaled; 📝, ⏪ and 🔁 use a fixed scale, see below; ⏱️, ⏪ and 🔁 are flipped so lower is
   better; capped at ±3), their weighted mean is
   re-standardized, and score = 1.00 + 0.15 × z. So 1.00 is the cohort's center and 1.15 is one standard deviation
   above it (`DEVPERF_SCORE_SPREAD`). Unlike percentiles, it keeps how far apart people are.
@@ -147,7 +148,7 @@ because counts are easy to game. Each person is scored two ways within each peri
   compared on a full-month pace (`--values` still shows raw counts); under 20%
   (`DEVPERF_MIN_AVAILABILITY`) they aren't ranked that period. Roster status (`devperf roster ooo` /
   `status`) takes a whole day out; calendar OOO takes out its share of that day's working hours.
-  Work done on days marked out is scaled up too. The ⏪ and 🔁 rates aren't divided: they're
+  Work done on days marked out is scaled up too. The 📝, ⏪ and 🔁 rates aren't divided: they're
   already per piece of work, and time off shrinks their top and bottom alike.
 
 | Input | Value | Better | Weight |
@@ -155,37 +156,40 @@ because counts are easy to game. Each person is scored two ways within each peri
 | 🔀 merged | PRs merged | more | 1 |
 | 👀 reviews | reviews of other people's PRs | more | 1 |
 | 💬 PRs w/ feedback | other people's PRs they reviewed with comments or commented on | more | 1 |
-| ⏱️ review | median request → first review | faster | 1 |
-| ⏱️ live→merge | median opened (or marked ready, if it started as a draft) → merged, own PRs | faster | 1 |
+| ⏱️ review | median request → first review (draft-phase requests start when marked ready) | faster | 1 |
+| ⏱️ commit→merge | median first commit (else PR opened) → merged, own PRs | faster | 2 |
+| ⏱️ commit→PR | median first commit → PR opened, own merged PRs with commit dates recorded | faster | 1 |
+| 📝 draft PRs | share of their merged non-revert PRs that used draft (started as draft or converted to draft) | more | 0.5 |
 | ⏱️ ticket→PR | median ticket went Active (else created) → first PR | faster | 1 |
 | 🌿 commits | landed commits (not PR merge/squash commits; a squash-merged PR's own commits instead) | more | 1 |
 | 📋 closed | work items closed, including 🧹 triaged (closed as not planned / duplicate / Removed) | more | 1 |
 | ⏪ reverted | share of their merged PRs that got reverted (`report reverts`), self-reverts included; PRs that are themselves reverts aren't counted. By when the PR merged | fewer | 2 |
-| 🔁 push-back/PR | reviews that sent their merged PR back (changes requested / waiting for author / rejected) per merged PR that got reviewed (`report review-rounds`' cycles avg) | fewer | 2 |
+| 🔁 push-back/PR | reviews that sent their merged PR back once live (changes requested / waiting for author / rejected; draft-phase reviews excluded) per merged PR that got reviewed (`report review-rounds`' cycles avg) | fewer | 2 |
 
-The two rates are per piece of work so that shipping more doesn't mean ranking lower: someone who
-merges 40 PRs and has 2 reverted (5%) beats someone who merges 4 and has 1 reverted (25%). ⏪
+The three rates are per piece of work so that shipping more doesn't mean ranking lower: someone who
+merges 40 PRs and has 2 reverted (5%) beats someone who merges 4 and has 1 reverted (25%). 📝
+(`m_pr_drafts`) and ⏪ (`m_pr_reverted`) share the same denominator: one row per merged non-revert
+PR in the period it **merged**, so both rates stay between 0 and 1. ⏪
 counts PRs only: 🌿 commits include PRs' own commits, so there's no clean "direct commits shipped"
-to rate reverted direct commits against (they still show in `report reverts`). Each merged PR is
-one row (`m_pr_reverted`) flagged if it was ever reverted, in the period it **merged**, so the rate
-stays between 0 and 1. A revert that lands later changes that past period's rank: last month's
+to rate reverted direct commits against (they still show in `report reverts`). A revert that lands later changes that past period's rank: last month's
 ranks can move when one of last month's PRs is reverted today. Reverting your own merged PR
 counts: it's still your work undone. Revert PRs aren't counted as merged PRs, so reverting
 something doesn't lower your rate. 🔁 is per merged PR too (`m_review_rounds`, push-back before
 the merge, in the period it merged). 🔁 rates the author, not the reviewer: it counts only
-push-back (a reviewer saying "not ready"), not the number of reviews or comments, which say more
+live push-back (a reviewer saying "not ready" once the PR is out of draft), not draft feedback or
+the number of reviews or comments, which say more
 about how thorough the reviewers were. Unreviewed merges are left out of its denominator, so
 merging without review can't earn a perfect score; skipped review shows up in `review-rounds`'
 % unreviewed instead. Strict reviewers raise everyone they review, so compare within a team.
 
 Small numbers are noisy: one reverted PR out of one is 100%, one clean PR is 0%. So the rank scores
-both rates **shrunk toward the cohort's rate** for that period: (events + 5 × p̄) / (PRs + 5), where
+all three rates **shrunk toward the cohort's rate** for that period: (events + 5 × p̄) / (PRs + 5), where
 p̄ is everyone's events ÷ everyone's PRs. Someone with a couple of PRs lands near p̄; someone with
 50 PRs keeps close to their own rate. The 5 is `DEVPERF_RATE_PRIOR_N` (a number ≥ 0; 0 turns the
-shrinking off). These two inputs aren't re-standardized like the others, because that would undo
+shrinking off). These rate inputs aren't re-standardized like the others, because that would undo
 the shrink (with everyone on the same number of PRs, shrinking only rescales, and z-scores ignore
 scale). Their z is on a fixed scale instead: (shrunk rate − p̄) ÷ the SD of the cohort's raw rates,
-flipped so lower is better and capped at ±3; if the raw rates don't vary, it's 0 for everyone. So
+signed so better is positive (higher for 📝, lower for ⏪ and 🔁) and capped at ±3; if the raw rates don't vary, it's 0 for everyone. So
 with five people on one PR each and one of them reverted, that person's ⏪ z is −0.33, not −2.
 Percentiles follow the shrunk rates. `--values` shows the raw rate (as in `report reverts` /
 `review-rounds`). Nobody with zero PRs gets a rate: it stays `—`.
@@ -222,7 +226,7 @@ devperf report curve --last 1m --team platform             # one time slice
   Level and `emp` (employment) are as of the end of that period; `--employment contractor`
   ranks contractors against each other only.
 - For people with rank data, count inputs with no activity are 0. ⏱️ inputs with no data,
-  ⏪ when they merged no PR in the period, and 🔁 when none of their merged PRs got
+  📝 and ⏪ when they merged no PR in the period, and 🔁 when none of their merged PRs got
   reviewed show `—` and are left out of that person's weighted mean with their weight
   (neither best nor worst); a measured duration of zero, or a rate of zero, is valid data.
 - `vs lvl` = score − the mean score of the same level in that period. `--levels` shows the

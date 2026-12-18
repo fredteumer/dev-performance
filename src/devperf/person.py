@@ -358,7 +358,8 @@ def merged_prs(conn, f: Filters) -> Report:
         rows,
         [
             "👀 reviews · 💬 comments · 🔁 pushback (changes requested / waiting for author /"
-            " rejected), from others before merge · lines 🐙 only",
+            " rejected once live; draft-phase reviews excluded), from others before merge ·"
+            " lines 🐙 only",
         ],
     )
 

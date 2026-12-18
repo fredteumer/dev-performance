@@ -275,11 +275,14 @@ def test_stack_rank_cohort_is_active_rostered_people(conn):
     # bob did reviews, ann authored; ann has no review-speed data → left out of her mean
     assert bob.pcts["reviews_given"] == 100 and ann.pcts["reviews_given"] == 0
     assert ann.pcts["review_speed"] is None and bob.pcts["review_speed"] == 50
-    assert ann.values["live_to_merge"] == pytest.approx(9)  # median of 8h and 10h
-    # weighted mean of the percentiles she has (⏪ and 🔁 count twice); missing ones drop out
+    assert ann.values["commit_to_merge"] == pytest.approx(9)  # median of 8h and 10h
+    assert ann.values["commit_to_pr"] is None  # no first_commit_at recorded on fixture PRs
+    assert ann.values["draft_rate"] == 0.0
+    # weighted mean of the percentiles she has; missing ones drop out
     got = [(p, metrics.WEIGHTS[k]) for k, p in ann.pcts.items() if p is not None]
     assert ann.pct_score == pytest.approx(sum(p * w for p, w in got) / sum(w for _, w in got))
-    # bob merged nothing: nothing to rate for ⏪ or 🔁 (missing, not 0 or 100)
+    # bob merged nothing: nothing to rate for 📝, ⏪ or 🔁 (missing, not 0 or 100)
+    assert bob.values["draft_rate"] is None
     assert bob.values["revert_rate"] is None and bob.pcts["pushback_rate"] is None
     assert (ann.target, bob.target) == (0.90, 1.00)  # seeded level targets
     assert ann.vs_target == pytest.approx(ann.score - 0.90)
@@ -388,12 +391,15 @@ def test_weighted_mean_renormalizes_over_missing_inputs():
     assert metrics.wmean({"a": None, "b": None, "c": None}, w) is None
 
 
-def test_quality_inputs_weigh_twice_any_other_input():
+def test_rank_weights_reflect_quality_speed_and_open_priorities():
     w = dict(metrics.WEIGHTS)
-    assert w.pop("revert_rate") == w.pop("pushback_rate") == 2
-    assert set(w.values()) == {1}  # count (and ⏱️) inputs stay equal to each other
+    assert w.pop("revert_rate") == w.pop("pushback_rate") == w.pop("commit_to_merge") == 2
+    assert w.pop("draft_rate") == 0.5
+    assert set(w.values()) == {1}
     quality = [i for i in metrics.RANK_INPUTS if i.key in ("revert_rate", "pushback_rate")]
     assert not any(i.higher or i.kind in ("int", "dur") for i in quality)  # fewer is better
+    draft = next(i for i in metrics.RANK_INPUTS if i.key == "draft_rate")
+    assert draft.higher and draft.kind == "pct"
 
 
 def _ranked(conn, monkeypatch, given: dict[str, dict], avail=None):
@@ -415,7 +421,7 @@ def _ranked(conn, monkeypatch, given: dict[str, dict], avail=None):
 
     def values(given: dict) -> dict:
         out = {**empty, **given}
-        for k in ("revert_rate", "pushback_rate"):  # rates are given as (events, PRs)
+        for k in ("draft_rate", "revert_rate", "pushback_rate"):  # rates are given as (events, PRs)
             if k in given:
                 e, n = given[k]
                 out |= {k: e / n, f"{k}:events": e, f"{k}:n": n}
@@ -632,18 +638,133 @@ def test_revert_rate_sits_on_the_reverted_prs_merge(conn):
     assert ("2026-03-16", "ann") not in week
 
 
-def test_live_to_merge_skips_draft_time(conn):
+def test_commit_to_merge_and_commit_to_pr_include_coding_phase(conn):
+    conn.executescript(
+        f"""
+        INSERT INTO pull_requests (id, source, repo_id, number, external_id, author_id, state,
+                                   is_draft, created_as_draft, first_commit_at, created_at,
+                                   merged_at, fetched_at) VALUES
+            -- PR 3: first commit 4h before opening as draft; 16h draft; 1h live → 21h total
+            (3, 'gh', 1, 3, 'P3', 11, 'merged', 0, 1, '2026-03-01T20:00:00Z',
+             '{DAY}00:00:00Z', '{DAY}17:00:00Z', 'x'),
+            -- PR 4: opened as empty draft 2h before first commit → coding_h clamped to 0h
+            (4, 'gh', 1, 4, 'P4', 11, 'merged', 0, 1, '{DAY}02:00:00Z',
+             '{DAY}00:00:00Z', '{DAY}06:00:00Z', 'x');
+        INSERT INTO pr_events (pr_id, kind, at) VALUES
+            (3, 'ready_for_review', '{DAY}16:00:00Z'),
+            (4, 'ready_for_review', '{DAY}05:00:00Z');
+        """
+    )
+    rows = {r["pr_id"]: r for r in conn.execute("SELECT * FROM m_merge_time")}
+    assert rows[3]["coding_h"] == pytest.approx(4)
+    assert rows[3]["draft_h"] == pytest.approx(16)
+    assert rows[3]["total_h"] == pytest.approx(21)
+    assert rows[3]["has_first_commit"] == 1
+    assert rows[4]["coding_h"] == pytest.approx(0)
+    assert rows[4]["total_h"] == pytest.approx(6)
+    assert rows[4]["has_first_commit"] == 1
+    assert rows[1]["coding_h"] == pytest.approx(0) and rows[1]["has_first_commit"] == 0
+    for r in rows.values():
+        assert min(r[c] for c, _, _ in metrics.PHASES) >= 0
+        assert sum(r[c] for c, _, _ in metrics.PHASES) == pytest.approx(r["total_h"])
+
+    values = metrics.rank_inputs(conn, Filters(), "total")[("total", "ann")]
+    # commit_to_merge uses all 4 merged PRs: 6h, 8h, 10h, 21h → median 9h
+    assert values["commit_to_merge"] == pytest.approx(9)
+    # commit_to_pr uses only PRs with first_commit_at recorded (PR 3: 4h, PR 4: 0h → median 2h)
+    assert values["commit_to_pr"] == pytest.approx(2)
+
+
+def test_draft_phase_reviews_do_not_count_as_pushback(conn):
     conn.executescript(
         f"""
         INSERT INTO pull_requests (id, source, repo_id, number, external_id, author_id, state,
                                    is_draft, created_as_draft, created_at, merged_at,
                                    fetched_at) VALUES
-            (3, 'gh', 1, 3, 'P3', 11, 'merged', 0, 1, '{DAY}00:00:00Z', '{DAY}21:00:00Z', 'x');
-        INSERT INTO pr_events (pr_id, kind, at) VALUES (3, 'ready_for_review', '{DAY}20:00:00Z');
+            (3, 'gh', 1, 3, 'P3', 11, 'merged', 0, 1, '{DAY}00:00:00Z', '{DAY}10:00:00Z', 'x');
+        INSERT INTO pr_events (pr_id, kind, at) VALUES
+            (3, 'ready_for_review', '{DAY}04:00:00Z'),
+            (3, 'converted_to_draft', '{DAY}06:00:00Z'),
+            (3, 'ready_for_review', '{DAY}08:00:00Z');
+        INSERT INTO reviews (pr_id, reviewer_id, state, submitted_at, has_body, comment_count)
+        VALUES
+            -- initial draft feedback: excluded from pushback
+            (3, 21, 'changes_requested', '{DAY}02:00:00Z', 1, 1),
+            -- re-drafted window feedback: excluded from pushback
+            (3, 21, 'changes_requested', '{DAY}07:00:00Z', 1, 1),
+            -- live review after ready: counts as pushback
+            (3, 21, 'changes_requested', '{DAY}08:30:00Z', 1, 1),
+            (3, 21, 'approved', '{DAY}09:00:00Z', 0, 0);
+        """
+    )
+    row = conn.execute("SELECT reviews, pushback FROM m_review_rounds WHERE pr_id = 3").fetchone()
+    assert tuple(row) == (4, 1)
+
+
+def test_review_speed_starts_clock_when_draft_becomes_ready(conn):
+    conn.executescript(
+        f"""
+        INSERT INTO pull_requests (id, source, repo_id, number, external_id, author_id, state,
+                                   is_draft, created_as_draft, created_at, fetched_at) VALUES
+            -- PR 3: draft opened at 00:00, bob & cy requested at 01:00, ready at 04:00
+            (3, 'gh', 1, 3, 'P3', 11, 'open', 0, 1, '{DAY}00:00:00Z', 'x'),
+            -- PR 4: still a draft, bob requested at 01:00, never marked ready → omitted
+            (4, 'gh', 1, 4, 'P4', 11, 'open', 1, 1, '{DAY}00:00:00Z', 'x');
+        INSERT INTO pr_events (pr_id, kind, at, actor_id, subject_id) VALUES
+            (3, 'review_requested', '{DAY}01:00:00Z', 11, 21),
+            (3, 'review_requested', '{DAY}01:00:00Z', 11, 31),
+            (3, 'ready_for_review', '{DAY}04:00:00Z', 11, NULL),
+            (4, 'review_requested', '{DAY}01:00:00Z', 11, 21);
+        INSERT INTO reviews (pr_id, reviewer_id, state, submitted_at, has_body, comment_count)
+        VALUES
+            -- bob reviewed after ready: timed from 04:00 → 2h
+            (3, 21, 'approved', '{DAY}06:00:00Z', 0, 0),
+            -- cy reviewed proactively while still in draft: clamped to 0h
+            (3, 31, 'commented', '{DAY}02:00:00Z', 1, 0);
+        """
+    )
+    rows = conn.execute(
+        "SELECT pr_id, person_id, at, first_review_h, decision_h FROM m_review_speed"
+        " WHERE pr_id IN (3, 4) ORDER BY pr_id, person_id"
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [
+        (3, 2, f"{DAY}04:00:00Z", pytest.approx(2), pytest.approx(2)),
+        (3, 3, f"{DAY}04:00:00Z", pytest.approx(0), None),
+    ]
+
+
+def test_draft_rate_rewards_using_draft_on_merged_non_revert_prs(conn, monkeypatch):
+    conn.executescript(
+        f"""
+        INSERT INTO pull_requests (id, source, repo_id, number, external_id, author_id, state,
+                                   is_draft, created_as_draft, created_at, merged_at, reverts_pr,
+                                   fetched_at) VALUES
+            -- PR 3: started as draft (counts)
+            (3, 'gh', 1, 3, 'P3', 11, 'merged', 0, 1,
+             '{DAY}00:00:00Z', '{DAY}04:00:00Z', NULL, 'x'),
+            -- PR 4: converted to draft later (counts)
+            (4, 'gh', 1, 4, 'P4', 11, 'merged', 0, 0,
+             '{DAY}00:00:00Z', '{DAY}05:00:00Z', NULL, 'x'),
+            -- PR 5: revert PR started as draft (excluded from m_pr_drafts like m_pr_reverted)
+            (5, 'gh', 1, 5, 'P5', 11, 'merged', 0, 1,
+             '{DAY}06:00:00Z', '{DAY}07:00:00Z', 1, 'x');
+        INSERT INTO pr_events (pr_id, kind, at) VALUES (4, 'converted_to_draft', '{DAY}01:00:00Z');
         """
     )
     values = metrics.rank_inputs(conn, Filters(), "total")[("total", "ann")]
-    assert values["live_to_merge"] == pytest.approx(8)  # median of 8h, 10h, 1h live (not 21h)
+    # ann merged 4 non-revert PRs (1, 2, 3, 4); 2 of them used draft (3, 4)
+    assert values["draft_rate"] == pytest.approx(0.5)
+    assert (values["draft_rate:events"], values["draft_rate:n"]) == (2, 4)
+
+    # higher draft_rate gives a positive boost in stack_rank
+    rows = _two_people(
+        conn,
+        monkeypatch,
+        {"commits": 5, "draft_rate": (4, 4)},
+        {"commits": 5, "draft_rate": (0, 4)},
+    )
+    assert rows["ann"].rank == 1 and rows["ann"].score > rows["bob"].score
+    assert rows["ann"].zs["draft_rate"] > 0 > rows["bob"].zs["draft_rate"]
 
 
 def test_person_report_explains_no_rank_for_active_person_without_data(conn):

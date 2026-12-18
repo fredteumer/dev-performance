@@ -23,6 +23,7 @@ DROP VIEW IF EXISTS m_open_prs;
 DROP VIEW IF EXISTS m_review_pairs;
 DROP VIEW IF EXISTS m_reverts;
 DROP VIEW IF EXISTS m_pr_reverted;
+DROP VIEW IF EXISTS m_pr_drafts;
 DROP VIEW IF EXISTS m_calendar;
 DROP VIEW IF EXISTS v_calendar;
 
@@ -150,7 +151,9 @@ WHERE ci.is_bot = 0 AND ci.pkey IS NOT ai.pkey;
 -- voted on the PR: policies add whole lists of people who are never expected to answer.
 -- Reviewers already on the PR when it went up for review ("initial") are normal requests: ADO
 -- doesn't say whether the author or a policy put them there. If a person (re-)adds an auto
--- reviewer, that's a real request, timed from the first such add. The reviewer's answer is
+-- reviewer, that's a real request, timed from the first such add. Requests made while a PR is in
+-- draft start their clock at the first subsequent ready_for_review event (requests on PRs still
+-- in draft are omitted; an early review before ready measures 0h). The reviewer's answer is
 -- matched across all their accounts. NULL first_review_h = never reviewed.
 CREATE VIEW m_review_speed AS
 WITH ev AS (
@@ -167,8 +170,29 @@ req AS (
     FROM ev
     GROUP BY pr_id, subject_id
 ),
+eff AS (
+    SELECT q.pr_id, q.subject_id, q.requested_at, q.auto_added,
+           CASE
+               WHEN COALESCE(
+                   (SELECT e.kind = 'converted_to_draft'
+                    FROM pr_events e
+                    WHERE e.pr_id = q.pr_id
+                      AND e.kind IN ('ready_for_review', 'converted_to_draft')
+                      AND e.at <= q.requested_at
+                    ORDER BY e.at DESC, e.id DESC
+                    LIMIT 1),
+                   p.created_as_draft
+               ) = 1
+               THEN (SELECT MIN(e.at) FROM pr_events e
+                     WHERE e.pr_id = q.pr_id AND e.kind = 'ready_for_review'
+                       AND e.at >= q.requested_at)
+               ELSE q.requested_at
+           END AS effective_at
+    FROM req q
+    JOIN pull_requests p ON p.id = q.pr_id
+),
 ans AS (
-    SELECT q.pr_id, q.subject_id, q.requested_at,
+    SELECT q.pr_id, q.subject_id, q.effective_at,
         (SELECT MIN(v.submitted_at) FROM v_reviews v JOIN v_ident vi ON vi.id = v.reviewer_id
          WHERE v.pr_id = q.pr_id AND vi.pkey = si.pkey AND v.submitted_at >= q.requested_at
         ) AS first_review_at,
@@ -180,15 +204,20 @@ ans AS (
         EXISTS (SELECT 1 FROM v_reviews v JOIN v_ident vi ON vi.id = v.reviewer_id
                 WHERE v.pr_id = q.pr_id AND vi.pkey = si.pkey) AS voted,
         q.auto_added, si.person_id, si.is_bot, (si.pkey = ai.pkey) AS is_self
-    FROM req q
+    FROM eff q
     JOIN v_ident si ON si.id = q.subject_id
     JOIN pull_requests p ON p.id = q.pr_id
     LEFT JOIN v_ident ai ON ai.id = p.author_id
+    WHERE q.effective_at IS NOT NULL
 )
 SELECT a.pr_id, p.source, r.full_name AS scope, a.subject_id AS identity_id, a.person_id,
-       a.requested_at AS at, p.state AS pr_state,
-       (julianday(a.first_review_at) - julianday(a.requested_at)) * 24 AS first_review_h,
-       (julianday(a.decision_at) - julianday(a.requested_at)) * 24 AS decision_h
+       a.effective_at AS at, p.state AS pr_state,
+       CASE WHEN a.first_review_at IS NOT NULL
+            THEN MAX((julianday(a.first_review_at) - julianday(a.effective_at)) * 24, 0)
+       END AS first_review_h,
+       CASE WHEN a.decision_at IS NOT NULL
+            THEN MAX((julianday(a.decision_at) - julianday(a.effective_at)) * 24, 0)
+       END AS decision_h
 FROM ans a JOIN pull_requests p ON p.id = a.pr_id JOIN repos r ON r.id = p.repo_id
 WHERE a.is_self = 0 AND a.is_bot = 0 AND (a.auto_added = 0 OR a.voted = 1);
 
@@ -214,7 +243,8 @@ WHERE i.is_bot = 0;
 
 -- ⏱️ Time to merge, decomposed. Milestones are clamped so they're monotonic and every phase
 -- sums to the total:
---   created → ready (draft, author) → first request (to_request, author)
+--   first commit → created (coding, author; 0 when first_commit_at is absent or after created)
+--   → ready (draft, author) → first request (to_request, author)
 --   → first review by someone else (wait_review, reviewer)
 --   → last approval: split into on_author (changes requested / waiting for author → next push)
 --     and rereview (the rest, reviewer)
@@ -228,11 +258,12 @@ WHERE i.is_bot = 0;
 --     was pulled counts as that run instead.
 -- Missing milestones collapse to the next one (e.g. merged without approval → no
 -- approved_to_merge). PRs merged without any review by someone else put everything after
--- draft into no_review instead. stalled_in = the longest phase.
+-- draft into no_review instead. has_first_commit = 1 when first_commit_at was recorded
+-- (coding_h is real, not a fallback 0). stalled_in = the longest phase.
 CREATE VIEW m_merge_time AS
 WITH base AS (
     SELECT p.id, p.source, p.repo_id, p.number, p.author_id, ai.pkey AS apkey, ai.person_id,
-           p.created_at, p.merged_at, p.checks_fetched AS checks,
+           p.first_commit_at, p.created_at, p.merged_at, p.checks_fetched AS checks,
            CASE WHEN p.created_as_draft = 1 THEN
                (SELECT MIN(at) FROM pr_events WHERE pr_id = p.id AND kind = 'ready_for_review')
            END AS ready_at,
@@ -254,6 +285,8 @@ rv AS (
 ),
 ms AS (
     SELECT rv.*,
+        CASE WHEN first_commit_at IS NOT NULL AND julianday(first_commit_at) < julianday(created_at)
+             THEN julianday(first_commit_at) ELSE julianday(created_at) END AS ms_,
         julianday(created_at) AS m0,
         julianday(merged_at) AS m5
     FROM rv
@@ -335,7 +368,9 @@ cov AS (
 ),
 ph AS (
     SELECT m.id, m.source, m.repo_id, m.author_id, m.person_id, m.merged_at,
-           (m.m5 - m.m0) * 24 AS total_h,
+           (m.first_commit_at IS NOT NULL) AS has_first_commit,
+           (m.m5 - m.ms_) * 24 AS total_h,
+           (m.m0 - m.ms_) * 24 AS coding_h,
            (m.m1 - m.m0) * 24 AS draft_h,
            (m.m2 - m.m1) * 24 * r AS to_request_h,
            (m.m3 - m.m2) * 24 * r AS wait_review_h,
@@ -354,11 +389,12 @@ ph AS (
     LEFT JOIN cov ON cov.id = m.id
 )
 SELECT ph.id AS pr_id, ph.source, r.full_name AS scope, ph.author_id AS identity_id,
-       ph.person_id, ph.merged_at AS at, ph.total_h, ph.draft_h, ph.to_request_h,
-       ph.wait_review_h, ph.on_author_h, ph.rereview_h, ph.ci_h, ph.policy_h, ph.merge_wait_h,
-       ph.approved_to_merge_h, ph.no_review_h, ph.unreviewed,
-       CASE MAX(ph.draft_h, ph.to_request_h, ph.wait_review_h, ph.on_author_h, ph.rereview_h,
-                ph.ci_h, ph.policy_h, ph.merge_wait_h, ph.approved_to_merge_h, ph.no_review_h)
+       ph.person_id, ph.merged_at AS at, ph.has_first_commit, ph.total_h, ph.coding_h, ph.draft_h,
+       ph.to_request_h, ph.wait_review_h, ph.on_author_h, ph.rereview_h, ph.ci_h, ph.policy_h,
+       ph.merge_wait_h, ph.approved_to_merge_h, ph.no_review_h, ph.unreviewed,
+       CASE MAX(ph.coding_h, ph.draft_h, ph.to_request_h, ph.wait_review_h, ph.on_author_h,
+                ph.rereview_h, ph.ci_h, ph.policy_h, ph.merge_wait_h, ph.approved_to_merge_h,
+                ph.no_review_h)
            WHEN ph.no_review_h THEN 'no_review'
            WHEN ph.wait_review_h THEN 'wait_review'
            WHEN ph.approved_to_merge_h THEN 'approved_to_merge'
@@ -368,7 +404,8 @@ SELECT ph.id AS pr_id, ph.source, r.full_name AS scope, ph.author_id AS identity
            WHEN ph.on_author_h THEN 'on_author'
            WHEN ph.rereview_h THEN 'rereview'
            WHEN ph.to_request_h THEN 'to_request'
-           ELSE 'draft'
+           WHEN ph.draft_h THEN 'draft'
+           ELSE 'coding'
        END AS stalled_in
 FROM ph JOIN repos r ON r.id = ph.repo_id;
 
@@ -422,7 +459,9 @@ FROM m_review_comments c JOIN pull_requests p ON p.id = c.pr_id;
 -- 🔁 Review rounds: one row per merged PR (non-bot opener), credited to its opener at merge.
 -- Counts only what happened on or before merge, from reviewers other than the author:
 --   reviews   every submitted review/vote (incl. 🐙 "commented"), minus dismissed
---   pushback  reviews that sent it back: changes requested / waiting for author / rejected
+--   pushback  reviews that sent it back once live (changes requested / waiting for author /
+--             rejected); blocking reviews submitted while the PR was in draft are excluded so
+--             early draft feedback isn't penalized
 --   comments  review comments and replies from others
 CREATE VIEW m_review_rounds AS
 SELECT p.id AS pr_id, p.source, r.full_name AS scope, p.author_id AS identity_id,
@@ -433,7 +472,17 @@ SELECT p.id AS pr_id, p.source, r.full_name AS scope, p.author_id AS identity_id
         WHERE v.pr_id = p.id AND v.at <= p.merged_at) AS reviewers,
        (SELECT COUNT(*) FROM m_reviews v
         WHERE v.pr_id = p.id AND v.at <= p.merged_at
-          AND v.state IN ('changes_requested', 'waiting_for_author', 'rejected')) AS pushback,
+          AND v.state IN ('changes_requested', 'waiting_for_author', 'rejected')
+          AND COALESCE(
+              (SELECT e.kind = 'converted_to_draft'
+               FROM pr_events e
+               WHERE e.pr_id = p.id
+                 AND e.kind IN ('ready_for_review', 'converted_to_draft')
+                 AND e.at <= v.at
+               ORDER BY e.at DESC, e.id DESC
+               LIMIT 1),
+              p.created_as_draft
+          ) = 0) AS pushback,
        (SELECT COUNT(*) FROM m_review_comments c
         WHERE c.pr_id = p.id AND c.at <= p.merged_at) AS comments
 FROM pull_requests p
@@ -562,6 +611,21 @@ FROM pull_requests p
 JOIN repos r ON r.id = p.repo_id
 JOIN v_ident ai ON ai.id = p.author_id
 LEFT JOIN m_reverts v ON v.pr_id = p.id  -- at most one row per PR: its first revert
+WHERE p.state = 'merged' AND p.merged_at IS NOT NULL AND p.reverts_pr IS NULL
+  AND ai.is_bot = 0;
+
+-- 📝 Draft PRs: one row per merged non-revert PR (non-bot opener, merged_at known), credited to
+-- its opener at merge. used_draft = started as a draft or was converted to draft at any point.
+-- Bucketed by the merge so used_draft / merged stays in [0, 1].
+CREATE VIEW m_pr_drafts AS
+SELECT p.id AS pr_id, p.source, r.full_name AS scope, p.author_id AS identity_id, ai.person_id,
+       p.merged_at AS at,
+       (p.created_as_draft = 1 OR EXISTS (
+           SELECT 1 FROM pr_events e WHERE e.pr_id = p.id AND e.kind = 'converted_to_draft'
+       )) AS used_draft
+FROM pull_requests p
+JOIN repos r ON r.id = p.repo_id
+JOIN v_ident ai ON ai.id = p.author_id
 WHERE p.state = 'merged' AND p.merged_at IS NOT NULL AND p.reverts_pr IS NULL
   AND ai.is_bot = 0;
 
