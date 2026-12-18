@@ -214,28 +214,36 @@ def _unattributed_removals(conn, project: str) -> list[int]:
 
 def fetch_pr(
     c, project: str, pr: dict
-) -> tuple[dict, list | None, list, list | None, list, list[str]]:
-    """A PR's threads, work item ids, (once completed) policy evaluations and (🌿 if squash
-    merged) own commits, plus errors.
+) -> tuple[dict, list | None, list, list | None, list | None, list[str]]:
+    """A PR's threads, work item ids, and (once completed) policy evaluations and own commits,
+    plus errors.
 
-    Threads or own commits failing skips the PR (threads None + an error), so its stored
-    commits aren't replaced by none. Policies failing only reports: the PR is stored without
-    them, so whatever was stored before is kept. Open and abandoned PRs' policies are never
-    used, so they aren't read."""
+    Threads failing (or own commits failing on a squash merge) skips the PR (threads None + an
+    error), so its stored squash commits aren't replaced by none. Policies failing — or commits
+    failing on a non-squash completed PR — only reports: the PR is stored with None for that
+    piece, keeping what was stored before. Open and abandoned PRs skip both."""
     n = pr["pullRequestId"]
+    squash = ado_ingest.merge_strategy(pr) == "squash"
     try:
         threads, links = ado.pr_detail(c, project, pr)
         # 🌿 a squash merge's own commits are credited instead of the squash commit
-        squash = ado_ingest.merge_strategy(pr) == "squash"
-        commits = ado.pr_commits(c, project, pr) if squash else []
+        commits: list | None = ado.pr_commits(c, project, pr) if squash else None
     except HttpError as e:
-        return pr, None, [], None, [], [f"{project} PR {n}: {e}"]
+        return pr, None, [], None, None, [f"{project} PR {n}: {e}"]
     if pr["status"] != "completed":
-        return pr, threads, links, None, commits, []
+        return pr, threads, links, None, None, []
+    errs: list[str] = []
+    if not squash:
+        try:
+            commits = ado.pr_commits(c, project, pr)
+        except HttpError as e:
+            errs.append(f"{project} PR {n} commits: {e}")
     try:
-        return pr, threads, links, ado.pr_policies(c, project, pr), commits, []
+        policies = ado.pr_policies(c, project, pr)
     except HttpError as e:
-        return pr, threads, links, None, commits, [f"{project} PR {n} policies: {e}"]
+        policies = None
+        errs.append(f"{project} PR {n} policies: {e}")
+    return pr, threads, links, policies, commits, errs
 
 
 def _pull_ado(conn, rows: list, since_for: SinceFor, run_id: int, scoped: bool):

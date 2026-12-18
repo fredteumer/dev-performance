@@ -69,6 +69,24 @@ def _events(ids: Identities, nodes: list[dict]) -> list[tuple]:
     return rows
 
 
+def _first_commit_at(node: dict) -> str | None:
+    """⏱️ Earliest authoredDate across the PR's commits (`commits`, else timeline commits)."""
+    own = (node.get("commits") or {}).get("nodes") or []
+    dates = [d for n in own if (d := (n.get("commit") or {}).get("authoredDate"))]
+    if not dates:
+        timeline = (node.get("timelineItems") or {}).get("nodes") or []
+        dates = [
+            d
+            for t in timeline
+            if t.get("__typename") == "PullRequestCommit"
+            and (
+                d := (t.get("commit") or {}).get("authoredDate")
+                or (t.get("commit") or {}).get("committedDate")
+            )
+        ]
+    return min(dates) if dates else None
+
+
 def store_pr(conn: sqlite3.Connection, ids: Identities, repo_id: int, node: dict) -> dict[str, int]:
     """Upsert one PR and replace its children. Returns counts (incl. truncated collections)."""
     events = _events(ids, node["timelineItems"]["nodes"])
@@ -88,6 +106,7 @@ def store_pr(conn: sqlite3.Connection, ids: Identities, repo_id: int, node: dict
             "state": PR_STATE[node["state"]],
             "is_draft": int(node["isDraft"]),
             "created_as_draft": int(created_as_draft(events, node["isDraft"])),
+            "first_commit_at": _first_commit_at(node),
             "created_at": node["createdAt"],
             "updated_at": node["updatedAt"],
             "closed_at": node["closedAt"],

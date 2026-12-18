@@ -678,19 +678,43 @@ WITH_PROJECT = {**PR, "repository": {**PR["repository"], "project": {"id": "p1"}
 
 
 def test_policy_errors_are_reported_and_keep_what_was_stored(conn):
-    ok = RoutedClient({**DETAIL, "/policy/evaluations": ({"value": POLICIES}, {})})
-    pr, threads, links, policies, _, errs = fetch_pr(ok, "P", WITH_PROJECT)
-    assert (len(threads), links, len(policies), errs) == (len(THREADS), ["900"], 3, [])
+    ok = RoutedClient(
+        {
+            **DETAIL,
+            "/policy/evaluations": ({"value": POLICIES}, {}),
+            "/commits": ({"value": OWN}, {}),
+        }
+    )
+    pr, threads, links, policies, commits, errs = fetch_pr(ok, "P", WITH_PROJECT)
+    assert (len(threads), links, len(policies), len(commits), errs) == (
+        len(THREADS),
+        ["900"],
+        3,
+        3,
+        [],
+    )
     artifact = ok.calls[-1][1]["artifactId"]
     assert artifact == "vstfs:///CodeReview/CodeReviewId/p1/42"
     ids = Identities(conn, "ado")
-    ado.store_pr(conn, ids, 1, pr, threads, links, policies)
+    ado.store_pr(conn, ids, 1, pr, threads, links, policies, commits=commits)
+    assert conn.execute("SELECT first_commit_at FROM pull_requests").fetchone()[0] == (
+        "2026-03-01T12:00:00Z"
+    )
+    assert conn.execute("SELECT COUNT(*) FROM pr_commits").fetchone()[0] == 0  # not squashed
 
-    down = RoutedClient({**DETAIL, "/policy/evaluations": HttpError("503 GET x", 503)})
-    pr, threads, links, policies, _, errs = fetch_pr(down, "P", WITH_PROJECT)
-    assert threads and policies is None and errs == ["P PR 42 policies: 503 GET x"]
-    ado.store_pr(conn, ids, 1, pr, threads, links, policies)
-    assert conn.execute("SELECT checks_fetched FROM pull_requests").fetchone()[0] == 1
+    down = RoutedClient(
+        {
+            **DETAIL,
+            "/policy/evaluations": HttpError("503 GET x", 503),
+            "/commits": HttpError("503 GET c", 503),
+        }
+    )
+    pr, threads, links, policies, commits, errs = fetch_pr(down, "P", WITH_PROJECT)
+    assert threads and policies is None and commits is None
+    assert errs == ["P PR 42 commits: 503 GET c", "P PR 42 policies: 503 GET x"]
+    ado.store_pr(conn, ids, 1, pr, threads, links, policies, commits=commits)
+    row = conn.execute("SELECT checks_fetched, first_commit_at FROM pull_requests").fetchone()
+    assert tuple(row) == (1, "2026-03-01T12:00:00Z")
     assert conn.execute("SELECT COUNT(*) FROM pr_policies").fetchone()[0] == 3
 
     broken = RoutedClient({"/threads": HttpError("500 GET y", 500)})
@@ -698,25 +722,28 @@ def test_policy_errors_are_reported_and_keep_what_was_stored(conn):
     assert threads is None and errs == ["P PR 42: 500 GET y"]
 
 
-def test_open_prs_skip_the_policy_call():
+def test_open_prs_skip_the_policy_and_commits_calls():
     c = RoutedClient(DETAIL)
-    _, _, _, policies, _, errs = fetch_pr(c, "P", {**WITH_PROJECT, "status": "active"})
-    assert policies is None and errs == []
-    assert not any("policy" in path for path, _ in c.calls)
+    _, _, _, policies, commits, errs = fetch_pr(c, "P", {**WITH_PROJECT, "status": "active"})
+    assert policies is None and commits is None and errs == []
+    assert not any("policy" in path or path.endswith("/commits") for path, _ in c.calls)
 
 
-def test_squash_prs_fetch_their_own_commits_and_skip_the_pr_if_that_fails():
+def test_completed_prs_fetch_commits_and_squash_skips_pr_on_commit_error():
     squashed = {**WITH_PROJECT, "completionOptions": {"mergeStrategy": "squash"}}
     policies = {"/policy/evaluations": ({"value": []}, {})}
     c = RoutedClient({**DETAIL, **policies, "/commits": ({"value": OWN}, {})})
     _, threads, _, _, commits, errs = fetch_pr(c, "P", squashed)
     assert threads and [x["commitId"] for x in commits] == ["c1", "c2", "c3"] and errs == []
-    c = RoutedClient({**DETAIL, **policies})
-    _, _, _, _, commits, _ = fetch_pr(c, "P", WITH_PROJECT)  # not squashed: no commits call
-    assert commits == [] and not any(p.endswith("/commits") for p, _ in c.calls)
+    # non-squash completed PRs also fetch commits (for first_commit_at), without skipping on error
+    c = RoutedClient({**DETAIL, **policies, "/commits": ({"value": OWN}, {})})
+    _, threads, _, _, commits, errs = fetch_pr(c, "P", WITH_PROJECT)
+    assert threads and len(commits) == 3 and errs == []
     down = RoutedClient({**DETAIL, **policies, "/commits": HttpError("503 GET z", 503)})
     _, threads, _, _, _, errs = fetch_pr(down, "P", squashed)
     assert threads is None and errs == ["P PR 42: 503 GET z"]
+    _, threads, _, _, commits, errs = fetch_pr(down, "P", WITH_PROJECT)
+    assert threads and commits is None and errs == ["P PR 42 commits: 503 GET z"]
 
 
 def build(bid, number=42, repo="R1", **over):
