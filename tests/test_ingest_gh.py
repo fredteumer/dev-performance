@@ -521,3 +521,36 @@ def test_migration_0017_removes_rename_duplicates_and_keeps_the_rest(conn):
         ("acme/other", "issues", "2026-02-01T00:00:00Z"),
     ]
     assert get_watermark(conn, "gh", "acme/old_name", "issues") is None
+
+
+def test_store_pr_records_earliest_commit_authored_date(conn):
+    ids = Identities(conn, "gh")
+    commits = [
+        gh_commit("c2", "alice", "2026-02-01T08:00:00Z"),
+        gh_commit("c1", "alice", "2026-01-31T18:00:00Z"),
+    ]
+    gh.store_pr(conn, ids, 1, merged_pr("M", 2, commits))
+    got = conn.execute("SELECT first_commit_at FROM pull_requests WHERE number = 7").fetchone()[0]
+    assert got == "2026-01-31T18:00:00Z"
+
+    # When `commits` isn't present on the node, falls back to PullRequestCommit in timelineItems.
+    gh.store_pr(conn, ids, 1, pr_node(id="PR_8", number=8))
+    got = conn.execute("SELECT first_commit_at FROM pull_requests WHERE number = 8").fetchone()[0]
+    assert got == "2026-02-02T11:00:00Z"
+
+
+def test_migration_0018_backfills_first_commit_at_from_pr_commits(conn):
+    ids = Identities(conn, "gh")
+    commits = [
+        gh_commit("c2", "alice", "2026-02-01T08:00:00Z"),
+        gh_commit("c1", "alice", "2026-01-31T18:00:00Z"),
+    ]
+    gh.store_pr(conn, ids, 1, merged_pr("S", 1, commits))
+    conn.execute("DROP VIEW m_merge_time")
+    conn.execute("ALTER TABLE pull_requests DROP COLUMN first_commit_at")
+    conn.execute("DELETE FROM schema_migrations WHERE version LIKE '0018%'")
+    conn.commit()
+
+    assert [v for v in db.migrate(conn) if v.startswith("0018")]
+    got = conn.execute("SELECT first_commit_at FROM pull_requests WHERE number = 7").fetchone()[0]
+    assert got == "2026-01-31T18:00:00Z"

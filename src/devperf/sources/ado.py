@@ -207,7 +207,8 @@ def pr_detail(c: Client, project: str, pr: dict) -> tuple[list[dict], list[str]]
 
 
 def pr_commits(c: Client, project: str, pr: dict, top: int = 1000) -> list[dict]:
-    """🌿 A PR's own (source branch) commits, newest first. Fetched only for squash merges."""
+    """🌿 A PR's own (source branch) commits, newest first. Fetched for completed PRs (squash
+    credit + earliest commit date)."""
     path = (
         f"{_q(project)}/_apis/git/repositories/{pr['repository']['id']}"
         f"/pullRequests/{pr['pullRequestId']}/commits"

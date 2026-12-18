@@ -159,7 +159,9 @@ def store_pr(
 ) -> dict[str, int]:
     """`policies` = the PR's policy evaluations. None = not read this time (open PR, or the
     call failed): the policies stored before, and checks_fetched, are kept. `commits` are the
-    PR's own commits, fetched for squash merges (`merge_strategy`)."""
+    PR's own commits, fetched for completed PRs (used for `first_commit_at`, and stored in
+    `pr_commits` for squash merges); None = not read this time, keeping any stored
+    `first_commit_at`."""
     created = pr["creationDate"]
     author = person(ids, pr.get("createdBy"), created)
     events: list[tuple] = []
@@ -201,11 +203,23 @@ def store_pr(
     closed_at = pr.get("closedDate")
     merged = status == "completed"
     stamps = [created, closed_at, *(e[1] for e in events), *(c["created_at"] for c in comments)]
+    strategy = merge_strategy(pr)
     checks = {} if policies is None else {"checks_fetched": 1}
+    first_commit = (
+        {}
+        if commits is None
+        else {
+            "first_commit_at": min(
+                (d for c in commits if (d := (c.get("author") or {}).get("date"))),
+                default=None,
+            )
+        }
+    )
     pr_id = replace_pr(
         conn,
         {
             **checks,
+            **first_commit,
             "source": "ado",
             "repo_id": repo_id,
             "number": pr["pullRequestId"],
@@ -228,12 +242,13 @@ def store_pr(
             "changed_files": None,
             "merge_sha": (pr.get("lastMergeCommit") or {}).get("commitId") if merged else None,
             "merge_parents": None,
-            "merge_strategy": merge_strategy(pr),
+            "merge_strategy": strategy,
             "reverts_pr": None,  # ⏪ re-derived from the title by link_reverts after the pull
         },
     )
     insert_events(conn, pr_id, events)
-    insert_pr_commits(conn, pr_id, [_pr_commit(c) for c in commits or []])
+    if strategy == "squash":
+        insert_pr_commits(conn, pr_id, [_pr_commit(c) for c in commits or []])
     if policies is not None:
         conn.execute("DELETE FROM pr_policies WHERE pr_id = ?", (pr_id,))
         insert_policies(conn, pr_id, policies)

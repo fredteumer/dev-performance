@@ -156,6 +156,7 @@ erDiagram
         int author_id FK "opener = author"
         text state "open | merged | closed"
         int created_as_draft
+        text first_commit_at "⏱️ earliest commit authored_at on the PR"
         text created_at
         text merged_at
         int checks_fetched "1 = ADO policies pulled: approved → merged can be split"

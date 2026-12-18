@@ -118,8 +118,10 @@ their authors (login, else email, like any commit), once per SHA, and not if the
 (say, on `dev` before a release PR was squashed into `main`). Teams that squash and teams that
 merge then compare fairly on `commits`. Spotting a squash:
 
-- 🔷 the PR's completion merge strategy (`completionOptions.mergeStrategy`) is `squash`. Only
-  those PRs get the extra `pullRequests/{id}/commits` call.
+- 🔷 the PR's completion merge strategy (`completionOptions.mergeStrategy`) is `squash`. Every
+  completed PR gets a `pullRequests/{id}/commits` call for its earliest commit date
+  (`first_commit_at`), and squash-merged PRs also store those commits in `pr_commits` for commit
+  credit.
 - 🐙 GitHub doesn't record the merge method, so a merged PR counts as squashed when it has
   **more than one commit**, its merge commit has **one parent** and **isn't one of the PR's own
   commits**, and **no other landed commit belongs to the PR**. A rebase merge also lands
@@ -191,8 +193,8 @@ Known gaps:
   `devperf data backfill --source ado` re-reads them (`sync` only re-reads PRs that moved).
 
 ⏱️ **What a backfill's time depends on.** 🔷 ADO lists PRs, commits and work items in pages, but
-each PR then gets its own calls (threads, linked work items, branch-policy evaluations once it's
-completed, and its commits if it was squash-merged), so a backfill's time grows with the number of
+each PR then gets its own calls (threads, linked work items, and once completed its branch-policy
+evaluations and own commits), so a backfill's time grows with the number of
 PRs in scope and ADO's rate limits. 🐙 GitHub pulls PRs with their timelines and reviews in
 GraphQL batches, so the same number of PRs goes much faster there. A repo scope file is the
 biggest lever on a large organization. The database and the gzipped raw cache grow with the
