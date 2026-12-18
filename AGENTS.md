@@ -371,13 +371,18 @@ re-propose them.
   `REPORTS`; it only reads `m_*` views and `stack_rank`. Its chart uses `plotext` (pinned
   `<6`: 6.x renders empty bars). Commands outside a drawer's shared flags use `@standalone`.
 - Stack rank (`metrics.stack_rank`) is built only from the same `m_*` views. Inputs live in
-  `RANK_INPUTS` (`RankInput`: key, label, direction, kind, weight). Count and ⏱️ inputs weigh 1
-  and stay equal to each other; the quality inputs (⏪ `revert_rate` from `m_pr_reverted`, 🔁
-  `pushback_rate` from `m_review_rounds`) weigh 2 each. Keep quality inputs as rates per piece of
+  `RANK_INPUTS` (`RankInput`: key, label, direction, kind, weight). Quality inputs (⏪ `revert_rate`
+  from `m_pr_reverted`, 🔁 `pushback_rate` from `m_review_rounds`, excluding draft-phase blocking
+  reviews) and end-to-end delivery speed (⏱️ `commit_to_merge` from `m_merge_time.total_h`) weigh 2
+  each; volume, review speed, ⏱️ `commit_to_pr` (`m_merge_time.coding_h` where `has_first_commit = 1`)
+  and ⏱️ `ticket_to_pr` weigh 1 each; 📝 `draft_rate` (from `m_pr_drafts`) weighs 0.5 as a light
+  boost for building in the open. Keep rate inputs per piece of
   work, so shipping more isn't punished, with numerator and denominator on the **same rows**
-  (one per merged PR, bucketed by its merge), so a rate can't leave [0, 1] or lose events: ⏪ =
+  (one per merged PR, bucketed by its merge), so a rate can't leave [0, 1] or lose events: 📝 =
+  share of merged non-revert PRs that used draft (higher is better); ⏪ =
   share of merged PRs (revert PRs aside) that got reverted, self-reverts included; 🔁 =
-  push-back reviews per *reviewed* merged PR (unreviewed merges would flatter it). Rates are
+  live push-back reviews per *reviewed* merged PR (unreviewed merges would flatter it; draft-phase
+  blocking reviews are excluded). Rates are
   scored shrunk toward the cohort's pooled rate (`metrics.shrink`: (events + α·p̄) / (n + α),
   α = `config.rate_prior_n()`, validated where rank runs), so `rank_inputs` keeps each rate's
   `:events` / `:n` parts; `--values` shows the raw rate. Never re-standardize a shrunk rate (it
@@ -455,7 +460,7 @@ period (baseline / tracked), and grouped by day, week, month or total.
 | Reviews with comments | Reviews (and review threads) left per reviewer that carry at least one comment |
 | Reviewer clearance speed | Per reviewer: review requested → first review, and → approval/decision. "Who clears reviews fastest" |
 | Open → review requested | PR created (draft or not) → first review request. Measures how long the author takes to put the PR up for review. 🔷 ADO adds reviewers at publish, so there it's draft → published (non-drafts are 0) |
-| Time to merge (decomposed) | Created → merged, split into phases: draft · waiting for first review · waiting on author (changes requested / ADO "waiting for author") · re-review · approved but not merged, which 🔷 ADO splits into CI (required PR pipelines running / required build policy pending), policy (other required policies) and people (nothing pending); 🐙 GitHub keeps it whole. Each phase is attributed to author, reviewer, pipeline, process or people |
+| Time to merge (decomposed) | First commit (else PR created) → merged, split into phases: coding (first commit → PR opened) · draft · waiting for first review · waiting on author (changes requested / ADO "waiting for author") · re-review · approved but not merged, which 🔷 ADO splits into CI (required PR pipelines running / required build policy pending), policy (other required policies) and people (nothing pending); 🐙 GitHub keeps it whole. Each phase is attributed to author, reviewer, pipeline, process or people |
 | Issue/ticket → PR | Linked work item → PR opened, measured from both ticket *created* and ticket *went Active* |
 | ⏪ Reverts | PRs and commits that got reverted (`m_reverts`), credited to the author of the reverted work, with time from its merge to the revert's merge. Detected at ingest; only the link is stored |
 
@@ -490,6 +495,7 @@ per line. Don't invent new ones ad hoc; extend this table instead.
 | 👥 | roster · people · identities · status changes |
 | 📚 | repo inventory · repo state (active, dormant, archived) |
 | 🔀 | pull requests |
+| 📝 | drafts · draft PRs |
 | 👀 | reviews · review requests |
 | 💬 | comments · review threads |
 | 📋 | work items · issues · tickets |

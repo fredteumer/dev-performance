@@ -52,6 +52,21 @@ Adding ⏪ and 🔁 at weight 2 moved every score, for past periods too (rank is
 the views each time). Re-check the 🎯 level targets with `devperf report rank --levels` and
 `devperf report curve`, and reset any that are now off with `devperf roster target`.
 
+## Commit-to-merge speed, early PR opening, and draft-safe reviews
+
+The stack rank and `report merge-time` now measure end-to-end delivery time from a PR's first
+commit (`pull_requests.first_commit_at`) instead of `live→merge`, add `⏱️ commit→PR` (weight 1)
+and a light `📝 draft PRs` boost (weight 0.5), weight `⏱️ commit→merge` at 2 (matching `⏪` and
+`🔁`), exclude draft-phase blocking reviews from `🔁 push-back/PR`, and start GitHub/ADO
+draft-phase review-speed clocks when the PR is next marked ready:
+
+- migration `0018_pr_first_commit.sql` backfills `first_commit_at` where `pr_commits` is already
+  stored (squash-merged PRs); other historical PRs fall back to `created_at` for `commit→merge`
+  and stay out of `commit→PR` until re-pulled;
+- run `devperf data backfill` once to populate `first_commit_at` across older GitHub and ADO PRs;
+- scores shift for past periods too: re-check `devperf report rank --levels` and
+  `devperf report curve`, and adjust `level_targets` with `devperf roster target` if needed.
+
 ## Renamed GitHub repos (📋 duplicate issues)
 
 Renaming a GitHub repo used to store its issues again under the new name, so each issue counted

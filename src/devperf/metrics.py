@@ -422,6 +422,7 @@ def open_to_request(conn, f: Filters, grain: str, group: str) -> Report:
 
 
 PHASES = [
+    ("coding_h", "coding", "author"),
     ("draft_h", "draft", "author"),
     ("to_request_h", "→req", "author"),
     ("wait_review_h", "wait rev", "reviewer"),
@@ -465,7 +466,8 @@ def merge_time(conn, f: Filters, grain: str, group: str) -> Report:
         cols,
         out,
         [
-            "phases: draft · →req (ready → review requested) · wait rev (→ first review)"
+            "phases: coding (first commit → PR opened) · draft (created → ready) · →req"
+            " (ready → review requested) · wait rev (→ first review)"
             " · on author (changes requested → next push) · re-rev (→ final approval)"
             " · no rev (merged without anyone else reviewing)",
             "approved → merged: 🔷 CI (required PR pipeline running or pending) · policy"
@@ -599,7 +601,8 @@ def review_rounds(conn, f: Filters, grain: str, group: str) -> Report:
         [
             "merged PRs per opener, by merge date; counts reviews/comments before merge only",
             "averages cover reviewed PRs only (unreviewed merges are the % unreviewed column)",
-            "cycles = reviews that sent it back (changes requested, waiting for author, rejected)",
+            "cycles = reviews that sent it back once live (changes requested, waiting for author,"
+            " rejected); draft-phase reviews are excluded",
         ],
     )
 
@@ -944,14 +947,17 @@ class RankInput(NamedTuple):
     weight: float  # in the weighted means behind score and pct_score
 
 
-# Volume and ⏱️ speed inputs weigh 1 each; the quality inputs (⏪ reverts, 🔁 push-back) weigh 2,
-# because counts are easy to game.
+# Quality (⏪ reverts, 🔁 push-back) and end-to-end speed (⏱️ commit→merge) weigh 2 each;
+# volume, review speed, ⏱️ commit→PR and ⏱️ ticket→PR weigh 1 each; 📝 draft PRs weighs 0.5
+# as a light boost for building in the open.
 RANK_INPUTS = [
     RankInput("merged_prs", "🔀 merged", True, "int", 1),
     RankInput("reviews_given", "👀 reviews", True, "int", 1),
     RankInput("reviews_with_comments", "💬 PRs w/ feedback", True, "int", 1),
     RankInput("review_speed", "⏱️ review", False, "dur", 1),
-    RankInput("live_to_merge", "⏱️ live→merge", False, "dur", 1),
+    RankInput("commit_to_merge", "⏱️ commit→merge", False, "dur", 2),
+    RankInput("commit_to_pr", "⏱️ commit→PR", False, "dur", 1),
+    RankInput("draft_rate", "📝 draft PRs", True, "pct", 0.5),
     RankInput("ticket_to_pr", "⏱️ ticket→PR", False, "dur", 1),
     RankInput("commits", "🌿 commits", True, "int", 1),
     RankInput("work_items_closed", "📋 closed", True, "int", 1),
@@ -1141,8 +1147,12 @@ def rank_inputs(conn, f: Filters, grain: str) -> dict[tuple[str, str], dict[str,
     for r in select(conn, "m_review_speed", f, grain, "person"):
         acc[(r["bucket"], r["grp"])]["review_speed"].append(r["first_review_h"])
     for r in select(conn, "m_merge_time", f, grain, "person"):
-        # Live = opened as a real PR, or first marked ready; time as a draft doesn't count.
-        acc[(r["bucket"], r["grp"])]["live_to_merge"].append(r["total_h"] - r["draft_h"])
+        # End-to-end delivery time: first commit (else PR created) → merged.
+        acc[(r["bucket"], r["grp"])]["commit_to_merge"].append(r["total_h"])
+        if r["has_first_commit"]:
+            acc[(r["bucket"], r["grp"])]["commit_to_pr"].append(r["coding_h"])
+    for r in select(conn, "m_pr_drafts", f, grain, "person"):
+        acc[(r["bucket"], r["grp"])]["drafted"].append(r["used_draft"])
     for r in select(conn, "m_ticket_to_pr", f, grain, "person"):
         h = r["from_active_h"] if r["from_active_h"] is not None else r["from_created_h"]
         acc[(r["bucket"], r["grp"])]["ticket_to_pr"].append(h)
@@ -1158,11 +1168,14 @@ def rank_inputs(conn, f: Filters, grain: str) -> dict[tuple[str, str], dict[str,
             for i in RANK_INPUTS
             if i.kind in ("int", "dur")
         }
-        # ⏪ share of their merged PRs (revert PRs aside) that got reverted, on the same rows, so
-        # it's in [0, 1]. PRs only: `commit` counts PRs' own commits too, so it's no denominator
-        # for reverted direct commits. 🔁 push-back reviews per reviewed merged PR. Raw rates,
-        # plus the parts stack_rank shrinks them from. No PR = nothing to rate: None, not 0.
-        for k, xs in (("revert_rate", m["reverted"]), ("pushback_rate", m["pushback"])):
+        # 📝 share of merged non-revert PRs that used draft; ⏪ share reverted (same rows, so in
+        # [0, 1]); 🔁 push-back reviews per reviewed merged PR (draft-phase reviews excluded). Raw
+        # rates, plus the parts stack_rank shrinks them from. No PR = nothing to rate: None, not 0.
+        for k, xs in (
+            ("draft_rate", m["drafted"]),
+            ("revert_rate", m["reverted"]),
+            ("pushback_rate", m["pushback"]),
+        ):
             out[key] |= {k: mean(xs), f"{k}:events": sum(xs), f"{k}:n": len(xs)}
     return out
 
@@ -1440,16 +1453,20 @@ def rank(conn, f: Filters, grain: str, values: bool = False) -> Report:
             f" under {config.get('min_availability'):.0%} = unranked."
             " Roster OOO takes out whole days, calendar OOO its hours",
             "people without usable rank inputs in the period are excluded from the cohort",
-            "⏱️ live→merge = median hours from a PR going live (opened, or marked ready if it"
-            " started as a draft) to merged; ⏱️ inputs are medians",
+            "⏱️ commit→merge = median hours from a PR's first commit (else PR opened) to merged;"
+            " ⏱️ commit→PR = median hours from first commit to PR opened (PRs with commit dates"
+            " recorded); ⏱️ inputs are medians",
+            "📝 draft PRs = share of merged non-revert PRs that used draft (higher is better,"
+            " light boost for building in the open)",
             "⏪ reverted = share of their merged PRs (revert PRs aside) reverted so far, self-"
             "reverts included, in the period each merged: a later revert moves a past period."
             " Reverted direct commits are in report reverts only",
-            "🔁 push-back/PR = reviews that sent a merged PR back (changes requested, waiting"
-            " for author, rejected) per reviewed merged PR. Rates aren't scaled by 🌴 avail",
-            f"⏪ and 🔁 are scored as (events + {prior:g} × the cohort's rate) ÷ (PRs + {prior:g}),"
-            " so a few PRs can't make 0% or 100%, and their z = (that − the cohort's rate) ÷ the"
-            " SD of the raw rates (not re-standardized, which would undo it);"
+            "🔁 push-back/PR = reviews that sent a merged PR back once live (changes requested,"
+            " waiting for author, rejected; draft-phase reviews excluded) per reviewed merged PR."
+            " Rates aren't scaled by 🌴 avail",
+            f"📝, ⏪ and 🔁 are scored as (events + {prior:g} × the cohort's rate) ÷"
+            f" (PRs + {prior:g}), so a few PRs can't make 0% or 100%, and their z = (that − the"
+            " cohort's rate) ÷ the SD of the raw rates (not re-standardized, which would undo it);"
             " --values shows the raw rate",
             "Small cohorts and short periods are noisy: read with the raw values (--values)",
         ],
